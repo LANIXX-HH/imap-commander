@@ -1,0 +1,16 @@
+{
+  "name": "imap-commander",
+  "version": "1.0.0",
+  "description": "IMAP-Migration im Browser (Total-Commander-Ansicht)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "express": "^5.3.0",
+    "imapflow": "^2.13.0",
+    "mailparser": "^3.15.5"
+  }
+}

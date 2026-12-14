@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IMAP Commander</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <strong>IMAP Commander</strong>
+  <span class="hint">Tab = Panel wechseln · Enter = öffnen · Leertaste/Einfg = markieren · F3 Ansicht · F5 Kopieren · F9 Download · Strg+Q Quick View</span>
+</header>
+
+<main id="panels">
+  <section class="panel" id="panel-0"></section>
+  <section class="panel" id="panel-1"></section>
+</main>
+
+<footer class="fkeys">
+  <button data-act="accounts">Konten</button>
+  <button data-act="view">F3 Ansicht</button>
+  <button data-act="quick">Strg+Q Quick View</button>
+  <button data-act="copy">F5 Kopieren</button>
+  <button data-act="download">F9 Download</button>
+  <button data-act="refresh">Strg+R Neu laden</button>
+  <button data-act="sync" class="primary">Sync / Mapping</button>
+</footer>
+
+<!-- Konto-Dialog -->
+<dialog id="dlg-accounts">
+  <h2>Konten</h2>
+  <ul id="account-list"></ul>
+  <form id="account-form">
+    <h3>Neues Konto (IMAP)</h3>
+    <label>Bezeichnung <input name="label" placeholder="z. B. Alt – Strato"></label>
+    <label>Server <input name="host" required placeholder="imap.example.com"></label>
+    <div class="row">
+      <label>Port <input name="port" type="number" value="993"></label>
+      <label class="chk"><input name="secure" type="checkbox" checked> SSL/TLS</label>
+      <label class="chk"><input name="rejectUnauthorized" type="checkbox" checked> Zertifikat prüfen</label>
+    </div>
+    <label>Benutzer <input name="user" required autocomplete="off"></label>
+    <label>Passwort <input name="pass" type="password" required autocomplete="new-password"></label>
+    <p class="err" id="account-err"></p>
+    <div class="actions">
+      <button type="button" data-close>Schließen</button>
+      <button type="submit" class="primary">Verbinden &amp; speichern</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Ansicht (F3) -->
+<dialog id="dlg-view" class="wide">
+  <div id="view-body"></div>
+  <div class="actions"><button data-close>Schließen (Esc)</button></div>
+</dialog>
+
+<!-- Sync / Mapping -->
+<dialog id="dlg-sync" class="wide">
+  <h2>Sync / Ordner-Mapping</h2>
+  <div class="row">
+    <label>Quelle <select id="sync-src"></select></label>
+    <button type="button" id="sync-swap" title="Quelle und Ziel tauschen">⇄</button>
+    <label>Ziel <select id="sync-dst"></select></label>
+    <button type="button" id="sync-load">Ordner laden</button>
+    <button type="button" id="sync-auto">Auto-Mapping</button>
+  </div>
+  <div class="map-wrap"><table id="map-table"><thead><tr><th><input type="checkbox" id="map-all" checked></th><th>Quellordner</th><th>Mails</th><th>→ Zielordner</th></tr></thead><tbody></tbody></table></div>
+  <div class="row">
+    <label class="chk"><input type="checkbox" id="sync-create" checked> Fehlende Zielordner anlegen</label>
+    <label class="chk"><input type="checkbox" id="sync-dry"> Dry-Run (nur analysieren)</label>
+  </div>
+  <div class="actions">
+    <button type="button" data-close>Schließen</button>
+    <button type="button" id="sync-start" class="primary">Sync starten</button>
+  </div>
+</dialog>
+
+<!-- Job-Fortschritt -->
+<dialog id="dlg-job" class="wide">
+  <h2 id="job-title">Job</h2>
+  <progress id="job-bar" value="0" max="1"></progress>
+  <p id="job-stats"></p>
+  <pre id="job-log"></pre>
+  <div class="actions">
+    <button type="button" id="job-cancel">Abbrechen</button>
+    <button type="button" data-close>Schließen</button>
+  </div>
+</dialog>
+
+<script src="app.js"></script>
+</body>
+</html>

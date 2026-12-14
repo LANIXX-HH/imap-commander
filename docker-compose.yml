@@ -1,0 +1,16 @@
+services:
+  imapcommander:
+    build: .
+    restart: unless-stopped
+    environment:
+      BASIC_AUTH_USER: admin
+      BASIC_AUTH_PASS: bitte-aendern
+    ports:
+      - "127.0.0.1:8080:8080"
+    # Hinter Traefik: ports entfernen und z. B. diese Labels nutzen
+    # labels:
+    #   - traefik.enable=true
+    #   - traefik.http.routers.imapcommander.rule=Host(`mail-migrate.example.de`)
+    #   - traefik.http.routers.imapcommander.entrypoints=websecure
+    #   - traefik.http.routers.imapcommander.tls.certresolver=letsencrypt
+    #   - traefik.http.services.imapcommander.loadbalancer.server.port=8080
