@@ -23,12 +23,13 @@ const anyDialogOpen = () => !!document.querySelector('dialog[open]');
 // ---------- Panel-Aufbau ----------
 function buildPanel(p) {
   p.el.innerHTML = `
+    <div class="panel-role">${p.i === 0 ? 'Altes Postfach <small>(Quelle)</small>' : 'Neues Postfach <small>(Ziel)</small>'}</div>
     <div class="panel-head"><select class="acc"></select></div>
     <div class="pathbar"></div>
     <div class="list" tabindex="0"></div>
     <div class="status"></div>`;
   p.sel = $('.acc', p.el); p.path = $('.pathbar', p.el); p.list = $('.list', p.el); p.status = $('.status', p.el);
-  p.sel.onchange = () => { p.accountId = p.sel.value; p.folder = ''; loadFolders(p); };
+  p.sel.onchange = () => { p.accountId = p.sel.value; p.folder = ''; p.opened = false; loadFolders(p); renderSteps(); };
   p.el.addEventListener('mousedown', () => setActive(p.i));
 }
 
@@ -52,6 +53,8 @@ async function loadFolders(p) {
   p.status.textContent = 'Lade Ordner…';
   try { p.folders = await api(`/api/accounts/${p.accountId}/folders`); }
   catch (e) { p.status.textContent = 'Fehler: ' + e.message; return; }
+  // Beim ersten Öffnen direkt den Posteingang zeigen (einfacher für Einsteiger)
+  if (p.folder === '' && !p.opened) { p.opened = true; const inbox = p.folders.find((f) => f.path.toUpperCase() === 'INBOX'); if (inbox) p.folder = inbox.path; }
   await openFolder(p, p.folder);
 }
 
@@ -81,6 +84,17 @@ async function openFolder(p, path, focusName) {
 function render(p) {
   p.path.textContent = p.accountId ? `${accounts.find((a) => a.id === p.accountId)?.label || ''}:/${p.folder}` : '';
   if (quickView && p === other()) return renderQuick();
+  if (!p.accountId) {
+    p.list.innerHTML = `<div class="empty">
+      <div class="empty-title">${p.i === 0 ? 'Hier erscheint Ihr altes Postfach' : 'Hier erscheint Ihr neues Postfach'}</div>
+      <p>${p.i === 0 ? 'Von hier werden die E-Mails kopiert. Im alten Postfach wird nichts gelöscht.' : 'Hierhin werden die E-Mails kopiert.'}</p>
+      <button class="primary" type="button">${p.i === 0 ? 'Altes Postfach verbinden' : 'Neues Postfach verbinden'}</button>
+      <p><a href="#" data-guide>Wie funktioniert das?</a></p></div>`;
+    $('button', p.list).onclick = () => openAccounts(p.i);
+    $('[data-guide]', p.list).onclick = (e) => { e.preventDefault(); openGuide(); };
+    updateStatus(p);
+    return;
+  }
   const rows = p.entries.map((e, k) => {
     const cls = [e.type === 'msg' ? (e.seen ? '' : 'unseen') : 'dir', p.marked.has(e.uid) ? 'marked' : '', k === p.cursor ? 'cursor' : ''].join(' ');
     if (e.type === 'msg') return `<tr data-k="${k}" class="${cls}"><td class="c-name" title="${esc(e.subject)}">${e.flagged ? '★ ' : ''}${esc(e.subject)}</td><td class="c-from">${esc(e.from)}</td><td class="c-date">${fmtDate(e.date)}</td><td class="c-size">${fmtSize(e.size)}</td></tr>`;
@@ -96,7 +110,7 @@ function render(p) {
 }
 
 function updateStatus(p) {
-  if (!p.accountId) { p.status.textContent = 'Kein Konto gewählt – „Konten“ unten öffnen'; return; }
+  if (!p.accountId) { p.status.textContent = 'Noch nicht verbunden'; return; }
   const msgs = p.entries.filter((e) => e.type === 'msg');
   const sel = msgs.filter((e) => p.marked.has(e.uid));
   const shown = msgs.length < p.total ? ` (neueste ${msgs.length} von ${p.total})` : '';
@@ -257,7 +271,7 @@ async function refreshAccounts() {
   $('#account-list').querySelectorAll('[data-del]').forEach((b) => b.onclick = async () => {
     await api('/api/accounts/' + b.dataset.del, { method: 'DELETE' });
     panels.forEach((p) => { if (p.accountId === b.dataset.del) { p.accountId = ''; loadFolders(p); } });
-    refreshAccounts();
+    await refreshAccounts(); renderSteps();
   });
 }
 
@@ -266,17 +280,69 @@ $('#account-form').onsubmit = async (ev) => {
   const f = ev.target, btn = $('button[type=submit]', f);
   const body = Object.fromEntries(new FormData(f));
   body.secure = f.secure.checked; body.rejectUnauthorized = f.rejectUnauthorized.checked;
+  const role = Number(body.role || 0);
+  const prov = PROVIDERS.find((x) => x.id === body.provider);
+  if (!body.label) body.label = `${role === 0 ? 'Alt' : 'Neu'} · ${prov && prov.id !== 'other' ? prov.name.split(' (')[0] + ' · ' : ''}${body.user}`;
+  if (!body.host) { $('#account-err').textContent = 'Bitte Anbieter wählen oder Server eintragen.'; $('#srv').open = true; return; }
   $('#account-err').textContent = ''; btn.disabled = true; btn.textContent = 'Verbinde…';
   try {
     const r = await api('/api/accounts', { method: 'POST', body });
-    f.reset();
+    f.reset(); setProvider('');
     await refreshAccounts();
-    const empty = panels.find((p) => !p.accountId);
-    if (empty) { empty.accountId = r.id; empty.sel.value = r.id; loadFolders(empty); }
+    const tp = panels[role];
+    tp.accountId = r.id; tp.sel.value = r.id; tp.folder = ''; tp.opened = false; loadFolders(tp);
+    renderSteps();
+    $('#dlg-accounts').close();
   } catch (e) { $('#account-err').textContent = e.message; }
   btn.disabled = false; btn.textContent = 'Verbinden & speichern';
 };
 $('#account-form').secure.onchange = (e) => { $('#account-form').port.value = e.target.checked ? 993 : 143; };
+
+// ---------- Anbieter-Voreinstellungen ----------
+$('#provider').innerHTML = '<option value="">— bitte wählen —</option>' + PROVIDERS.map((x) => `<option value="${x.id}">${esc(x.name)}</option>`).join('');
+function setProvider(id) {
+  const f = $('#account-form'), prov = PROVIDERS.find((x) => x.id === id);
+  f.provider.value = id || '';
+  const h = $('#provider-hint');
+  if (!prov) { h.hidden = true; return; }
+  if (prov.host) { f.host.value = prov.host; f.port.value = 993; f.secure.checked = true; }
+  else if (prov.id === 'other') { f.host.value = ''; }
+  $('#srv').open = prov.id === 'other';
+  h.innerHTML = prov.hint || ''; h.hidden = !prov.hint; h.classList.toggle('warn', !!prov.warn);
+}
+$('#provider').onchange = (e) => setProvider(e.target.value);
+$('#account-form').user.addEventListener('input', (e) => { const p = providerByEmail(e.target.value); if (p) setProvider(p.id); });
+
+function openAccounts(role) {
+  refreshAccounts();
+  const r = role ?? (panels[0].accountId ? (panels[1].accountId ? 0 : 1) : 0);
+  $('#account-form').querySelector(`input[name=role][value="${r}"]`).checked = true;
+  $('#account-err').textContent = '';
+  $('#dlg-accounts').showModal();
+  $('#account-form').user.focus();
+}
+
+// ---------- Schritt-Leiste ----------
+let migrated = false;
+function renderSteps() {
+  const s1 = !!panels[0].accountId, s2 = !!panels[1].accountId;
+  const steps = [
+    { n: 1, t: 'Altes Postfach verbinden', done: s1, go: () => openAccounts(0) },
+    { n: 2, t: 'Neues Postfach verbinden', done: s2, go: () => openAccounts(1) },
+    { n: 3, t: 'Nachsehen (freiwillig)', done: false, opt: true, go: () => openGuide() },
+    { n: 4, t: 'Umziehen', done: migrated, go: () => openSync() },
+  ];
+  const next = !s1 ? steps[0] : !s2 ? steps[1] : steps[3];
+  const el = $('#steps');
+  el.innerHTML = steps.map((s) => `<button type="button" class="step ${s.done ? 'done' : ''} ${s === next ? 'next' : ''} ${s.opt ? 'opt' : ''}" data-n="${s.n}"><span class="num">${s.done ? '✓' : s.n}</span>${s.t}</button>`).join('<span class="sep"></span>')
+    + `<button type="button" class="primary next-btn">${next === steps[3] ? (migrated ? 'Erneut umziehen' : 'Jetzt umziehen') : next.t}</button>`;
+  el.querySelectorAll('.step').forEach((b) => b.onclick = () => steps[b.dataset.n - 1].go());
+  $('.next-btn', el).onclick = () => next.go();
+}
+
+// ---------- Anleitung ----------
+function openGuide() { $('#dlg-guide').showModal(); try { localStorage.setItem('ic_guide_seen', '1'); } catch {} }
+$('#guide-start').onclick = () => { $('#dlg-guide').close(); if (panels[0].accountId && panels[1].accountId) openSync(); else openAccounts(); };
 
 // ---------- Sync / Mapping ----------
 let syncSrc = [], syncDst = [];
@@ -352,7 +418,7 @@ $('#sync-start').onclick = async () => {
   try {
     const r = await api('/api/sync', { method: 'POST', body: { source: $('#sync-src').value, target: $('#sync-dst').value, mapping, dryRun: dry, createFolders: $('#sync-create').checked } });
     $('#dlg-sync').close();
-    runJob(r.jobId, dry ? 'Sync – Dry-Run' : 'Sync', () => panels.forEach((p) => p.accountId === $('#sync-dst').value && loadFolders(p)));
+    runJob(r.jobId, dry ? 'Sync – Dry-Run' : 'Sync', () => { if (!dry) { migrated = true; renderSteps(); } panels.forEach((p) => p.accountId === $('#sync-dst').value && loadFolders(p)); });
   } catch (e) { alert(e.message); }
 };
 
@@ -360,11 +426,11 @@ $('#sync-start').onclick = async () => {
 document.querySelectorAll('[data-close]').forEach((b) => b.onclick = () => b.closest('dialog').close());
 
 const actions = {
-  accounts: () => { refreshAccounts(); $('#dlg-accounts').showModal(); },
+  accounts: () => openAccounts(), guide: openGuide,
   view: openView, quick: toggleQuick, copy: copySelected, download,
   refresh: () => loadFolders(cur()), sync: openSync,
 };
-document.querySelectorAll('.fkeys [data-act]').forEach((b) => b.onclick = () => actions[b.dataset.act]());
+document.querySelectorAll('.fkeys [data-act], .topbar [data-act]').forEach((b) => b.onclick = () => actions[b.dataset.act]());
 
 document.addEventListener('keydown', (ev) => {
   if (anyDialogOpen()) return;
@@ -393,5 +459,9 @@ panels.forEach(buildPanel);
 setActive(0);
 refreshAccounts().then(() => {
   panels.forEach(render);
-  if (!accounts.length) $('#dlg-accounts').showModal();
+  renderSteps();
+  let seen = false;
+  try { seen = localStorage.getItem('ic_guide_seen') === '1'; } catch {}
+  if (!seen) openGuide();
+  else if (!accounts.length) openAccounts(0);
 });

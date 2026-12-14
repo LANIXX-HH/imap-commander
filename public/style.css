@@ -42,9 +42,9 @@ a:hover { color: var(--c-primary-hover); text-decoration: underline; }
 .pathbar { padding: 4px 16px 10px; color: var(--c-text-secondary); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-bottom: 1px solid var(--c-border-divider); }
 .panel.active .pathbar { color: var(--c-primary); font-weight: 700; }
 
-select, input:not([type=checkbox]) { font: inherit; color: var(--c-text); background: #fff; border: 1px solid #8c8c94; border-radius: var(--radius-input); padding: 4px 10px; min-height: 32px; }
+select, input:not([type=checkbox]):not([type=radio]) { font: inherit; color: var(--c-text); background: #fff; border: 1px solid #8c8c94; border-radius: var(--radius-input); padding: 4px 10px; min-height: 32px; }
 select:focus, input:focus { outline: 2px solid var(--c-primary); outline-offset: 0; border-color: var(--c-primary); }
-input[type=checkbox] { accent-color: var(--c-primary); width: 14px; height: 14px; }
+input[type=checkbox], input[type=radio] { accent-color: var(--c-primary); width: 14px; height: 14px; }
 
 /* ---------- Tabelle ---------- */
 .list { flex: 1; overflow: auto; outline: none; }
@@ -110,7 +110,7 @@ dialog::backdrop { background: rgba(0,7,22,.7); }
 dialog h2 { margin: 16px 20px 12px; font-size: 20px; line-height: 24px; font-weight: 700; }
 dialog h3 { font-size: 16px; margin: 20px 0 8px; font-weight: 700; }
 dialog label { display: block; margin: 0 0 12px; font-weight: 700; font-size: 14px; }
-dialog label input:not([type=checkbox]), dialog label select { display: block; width: 100%; margin-top: 4px; font-weight: 400; }
+dialog label input:not([type=checkbox]):not([type=radio]), dialog label select { display: block; width: 100%; margin-top: 4px; font-weight: 400; }
 dialog .row { display: flex; gap: 12px; align-items: end; flex-wrap: wrap; margin-bottom: 4px; }
 dialog .row label { flex: 1; min-width: 160px; }
 dialog .row > button { margin-bottom: 12px; }
@@ -147,4 +147,55 @@ progress::-moz-progress-bar { background: var(--c-primary); border-radius: 10px;
   .fkeys button { flex: 1 1 40%; padding: 4px 8px; }
   table.files th.c-from, table.files td.c-from { display: none; }
   table.files th.c-name { width: 52%; } table.files th.c-date { width: 30%; } table.files th.c-size { width: 18%; }
+}
+
+/* ---------- Hilfe für Einsteiger ---------- */
+.help-btn { margin-left: auto; background: transparent; color: #fff; border-color: #fff; white-space: nowrap; }
+.help-btn:hover { background: #fff; color: var(--c-nav); border-color: #fff; }
+
+.steps { display: flex; align-items: center; gap: 4px; padding: 12px 20px 0; flex-wrap: wrap; }
+.steps .step { border: 0; background: none; color: var(--c-text-secondary); font-weight: 400; padding: 4px 8px; display: flex; align-items: center; gap: 8px; border-radius: 16px; }
+.steps .step:hover { background: #fff; color: var(--c-primary); }
+.steps .step .num { display: inline-flex; width: 22px; height: 22px; border-radius: 50%; border: 2px solid #8c8c94; align-items: center; justify-content: center; font-size: 12px; font-weight: 700; }
+.steps .step.done { color: var(--c-success); }
+.steps .step.done .num { border-color: var(--c-success); background: var(--c-success); color: #fff; }
+.steps .step.next { color: var(--c-primary); font-weight: 700; }
+.steps .step.next .num { border-color: var(--c-primary); background: var(--c-primary); color: #fff; }
+.steps .step.opt { font-style: italic; }
+.steps .sep { width: 24px; height: 2px; background: var(--c-border); }
+.steps .next-btn { margin-left: auto; }
+
+.panel-role { padding: 12px 16px 0; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .5px; color: var(--c-text-secondary); }
+.panel-role small { text-transform: none; font-weight: 400; letter-spacing: 0; }
+.panel-head { padding-top: 6px; }
+
+.empty { max-width: 380px; margin: 48px auto; padding: 0 16px; text-align: center; color: var(--c-text-secondary); }
+.empty-title { font-size: 18px; font-weight: 700; color: var(--c-text); margin-bottom: 8px; }
+.empty button { margin: 8px 0; }
+
+.role { margin: 0 0 12px; padding: 10px 12px; background: var(--c-selected-bg); border-radius: 8px; }
+.role-q { display: block; font-weight: 700; margin-bottom: 6px; }
+.role label.chk { margin: 4px 0; }
+.role small { color: var(--c-text-muted); }
+.provider-hint { margin: -4px 0 12px; padding: 10px 12px; border-left: 4px solid var(--c-primary); background: var(--c-selected-bg); border-radius: 0 8px 8px 0; font-size: 13px; }
+.provider-hint.warn { border-left-color: var(--c-error); background: #fff7f7; }
+details#srv { margin: 0 0 12px; border: 1px solid var(--c-border-divider); border-radius: 8px; padding: 8px 12px; }
+details#srv summary { cursor: pointer; font-weight: 700; color: var(--c-primary); }
+details#srv summary small { color: var(--c-text-muted); font-weight: 400; }
+details#srv[open] summary { margin-bottom: 10px; }
+
+dialog.guide { max-width: 720px; }
+.guide-body { max-height: 65vh; overflow: auto; }
+.guide-steps { padding-left: 22px; }
+.guide-steps li { margin-bottom: 10px; }
+.example { background: var(--c-selected-bg); border-radius: 8px; padding: 12px 16px; margin: 12px 0; }
+.example ol { margin: 8px 0 0; padding-left: 20px; }
+.tip { color: var(--c-text-secondary); font-size: 13px; }
+
+@media (max-width: 800px) {
+  .steps { padding: 8px 12px 0; }
+  .steps .step { font-size: 12px; padding: 2px 4px; }
+  .steps .sep { width: 8px; }
+  .steps .next-btn { width: 100%; margin: 6px 0 0; }
+  .help-btn { padding: 2px 12px; }
 }

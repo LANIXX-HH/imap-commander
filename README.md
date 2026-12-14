@@ -10,6 +10,9 @@ Ein kleiner Node.js-Dienst (imapflow) übernimmt IMAP, die Oberfläche läuft im
 ## Funktionen
 
 - Beliebig viele IMAP-Konten registrieren (Verbindung wird beim Speichern getestet)
+- Für Einsteiger: Anleitung mit Beispiel (öffnet sich beim ersten Besuch, danach über „? Anleitung“), Schritt-Leiste oben (1 altes Postfach → 2 neues Postfach → 3 nachsehen → 4 umziehen), Hinweise in leeren Panels
+- Voreinstellungen für über 20 Anbieter (`public/providers.js`), automatische Erkennung anhand der E-Mail-Adresse, mit Hinweisen zu App-Passwort bzw. IMAP-Freischaltung
+  - Microsoft (Outlook.com/Hotmail/Live) und Proton sind enthalten, aber mit Warnung: Microsoft erlaubt seit 09/2024 nur OAuth2, Proton nur über die Bridge
 - Zwei Panels: links/rechts je ein Konto, Ordner als `[ DIR ]`, Mails als Einträge
 - Mail-Vorschau: F3 (Fenster) oder Strg+Q (Quick View im anderen Panel)
   - HTML in Sandbox ohne Skripte, externe Bilder standardmäßig blockiert

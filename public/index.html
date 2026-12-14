@@ -10,7 +10,11 @@
 <header class="topbar">
   <strong>IMAP Commander</strong>
   <span class="hint">Tab = Panel wechseln · Enter = öffnen · Leertaste/Einfg = markieren · F3 Ansicht · F5 Kopieren · F9 Download · Strg+Q Quick View</span>
+  <button type="button" class="help-btn" data-act="guide">? Anleitung</button>
 </header>
+
+<!-- Schritt-Leiste: zeigt immer, wo der Nutzer steht und was als Nächstes kommt -->
+<nav id="steps" class="steps" aria-label="Schritte"></nav>
 
 <main id="panels">
   <section class="panel" id="panel-0"></section>
@@ -32,16 +36,26 @@
   <h2>Konten</h2>
   <ul id="account-list"></ul>
   <form id="account-form">
-    <h3>Neues Konto (IMAP)</h3>
-    <label>Bezeichnung <input name="label" placeholder="z. B. Alt – Strato"></label>
-    <label>Server <input name="host" required placeholder="imap.example.com"></label>
-    <div class="row">
-      <label>Port <input name="port" type="number" value="993"></label>
-      <label class="chk"><input name="secure" type="checkbox" checked> SSL/TLS</label>
-      <label class="chk"><input name="rejectUnauthorized" type="checkbox" checked> Zertifikat prüfen</label>
+    <h3>Postfach verbinden</h3>
+    <div class="role">
+      <span class="role-q">Welches Postfach ist das?</span>
+      <label class="chk"><input type="radio" name="role" value="0" checked> Altes Postfach <small>(links, von hier wird kopiert)</small></label>
+      <label class="chk"><input type="radio" name="role" value="1"> Neues Postfach <small>(rechts, hierhin wird kopiert)</small></label>
     </div>
-    <label>Benutzer <input name="user" required autocomplete="off"></label>
+    <label>E-Mail-Adresse <input name="user" required autocomplete="off" placeholder="z. B. anna.meier@gmx.de"></label>
+    <label>Anbieter <select name="provider" id="provider"></select></label>
+    <div class="provider-hint" id="provider-hint" hidden></div>
     <label>Passwort <input name="pass" type="password" required autocomplete="new-password"></label>
+    <details id="srv">
+      <summary>Servereinstellungen <small>(werden beim Anbieter automatisch ausgefüllt)</small></summary>
+      <label>Server <input name="host" required placeholder="imap.example.com"></label>
+      <div class="row">
+        <label>Port <input name="port" type="number" value="993"></label>
+        <label class="chk"><input name="secure" type="checkbox" checked> SSL/TLS</label>
+        <label class="chk"><input name="rejectUnauthorized" type="checkbox" checked> Zertifikat prüfen</label>
+      </div>
+      <label>Bezeichnung <input name="label" placeholder="wird automatisch gesetzt, z. B. GMX · anna.meier@gmx.de"></label>
+    </details>
     <p class="err" id="account-err"></p>
     <div class="actions">
       <button type="button" data-close>Schließen</button>
@@ -89,6 +103,35 @@
   </div>
 </dialog>
 
+<!-- Anleitung -->
+<dialog id="dlg-guide" class="guide">
+  <h2>So ziehen Sie Ihre E-Mails um</h2>
+  <div class="guide-body">
+    <p>Mit diesem Werkzeug kopieren Sie Ihre E-Mails aus dem alten Postfach in ein neues. Sie brauchen dafür nur Ihre E-Mail-Adressen und Passwörter. <b>Im alten Postfach wird nichts gelöscht.</b></p>
+    <ol class="guide-steps">
+      <li><b>Altes Postfach verbinden.</b> Klicken Sie auf „Postfach verbinden“. Wählen Sie „Altes Postfach“, geben Sie Ihre E-Mail-Adresse ein und Ihr Passwort. Der Anbieter wird meist automatisch erkannt.</li>
+      <li><b>Neues Postfach verbinden.</b> Genauso, nur mit „Neues Postfach“.</li>
+      <li><b>Nachsehen (wenn Sie möchten).</b> Links sehen Sie das alte Postfach, rechts das neue. Doppelklick auf einen Ordner öffnet ihn. Ein Klick auf eine E-Mail markiert sie, mit „F3 Ansicht“ lesen Sie sie. Mit „F9 Download“ speichern Sie eine E-Mail auf Ihrem Computer.</li>
+      <li><b>Umziehen.</b> Klicken Sie auf „Sync / Mapping“. Die Ordner werden automatisch zugeordnet. Setzen Sie zuerst den Haken bei „Dry-Run“ und klicken Sie „Sync starten“: Dann sehen Sie, was kopiert würde, ohne dass etwas passiert. Danach Haken entfernen und noch einmal „Sync starten“.</li>
+    </ol>
+    <div class="example">
+      <b>Beispiel:</b> Anna Meier wechselt von GMX zu IONOS.
+      <ol>
+        <li>Sie erlaubt bei GMX einmal den Zugriff (GMX → Einstellungen → POP3/IMAP Abruf).</li>
+        <li>„Postfach verbinden“ → Altes Postfach → <i>anna.meier@gmx.de</i> → GMX wird erkannt → Passwort → Verbinden.</li>
+        <li>„Postfach verbinden“ → Neues Postfach → <i>anna@meier-design.de</i> → Anbieter „IONOS“ wählen → Passwort → Verbinden.</li>
+        <li>„Sync / Mapping“ → Dry-Run → prüfen → Sync starten. Fertig.</li>
+      </ol>
+    </div>
+    <p class="tip"><b>Gut zu wissen:</b> Sie können den Umzug jederzeit wiederholen. Bereits kopierte E-Mails werden erkannt und nicht doppelt kopiert. Das ist praktisch, wenn kurz vor der Umstellung noch neue E-Mails im alten Postfach ankommen.</p>
+  </div>
+  <div class="actions">
+    <button type="button" data-close>Schließen</button>
+    <button type="button" class="primary" id="guide-start">Los geht's: Postfach verbinden</button>
+  </div>
+</dialog>
+
+<script src="providers.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
