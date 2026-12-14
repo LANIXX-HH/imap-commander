@@ -87,7 +87,7 @@ function errText(e) {
 }
 
 const wrap = (fn) => (req, res) => fn(req, res).catch((e) => {
-  console.error(req.method, req.path, errText(e));
+  console.error(req.method, req.path, 'folder=' + JSON.stringify(req.query.folder), errText(e));
   res.status(e.status || 500).json({ error: errText(e) });
 });
 
