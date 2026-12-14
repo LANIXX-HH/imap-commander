@@ -7,10 +7,14 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
+<!-- Texte stehen in i18n.js (DE/EN/RU) und werden über data-i18n* eingesetzt -->
 <header class="topbar">
   <strong>IMAP Commander</strong>
-  <span class="hint">Tab = Panel wechseln · Enter = öffnen · Leertaste/Einfg = markieren · F3 Ansicht · F5 Kopieren · F9 Download · Strg+Q Quick View</span>
-  <button type="button" class="help-btn" data-act="guide">? Anleitung</button>
+  <span class="hint" data-i18n="title_hint"></span>
+  <select id="lang" class="lang" aria-label="Sprache / Language / Язык">
+    <option value="de">DE</option><option value="en">EN</option><option value="ru">RU</option>
+  </select>
+  <button type="button" class="help-btn" data-act="guide" data-i18n="help_btn"></button>
 </header>
 
 <!-- Schritt-Leiste: zeigt immer, wo der Nutzer steht und was als Nächstes kommt -->
@@ -22,44 +26,44 @@
 </main>
 
 <footer class="fkeys">
-  <button data-act="accounts">Konten</button>
-  <button data-act="view">F3 Ansicht</button>
-  <button data-act="quick">Strg+Q Quick View</button>
-  <button data-act="copy">F5 Kopieren</button>
-  <button data-act="download">F9 Download</button>
-  <button data-act="refresh">Strg+R Neu laden</button>
-  <button data-act="sync" class="primary">Sync / Mapping</button>
+  <button data-act="accounts" data-i18n="btn_accounts"></button>
+  <button data-act="view" data-i18n="btn_view"></button>
+  <button data-act="quick" data-i18n="btn_quick"></button>
+  <button data-act="copy" data-i18n="btn_copy"></button>
+  <button data-act="download" data-i18n="btn_download"></button>
+  <button data-act="refresh" data-i18n="btn_refresh"></button>
+  <button data-act="sync" class="primary" data-i18n="btn_sync"></button>
 </footer>
 
 <!-- Konto-Dialog -->
 <dialog id="dlg-accounts">
-  <h2>Konten</h2>
+  <h2 data-i18n="acc_title"></h2>
   <ul id="account-list"></ul>
   <form id="account-form">
-    <h3>Postfach verbinden</h3>
+    <h3 data-i18n="acc_connect"></h3>
     <div class="role">
-      <span class="role-q">Welches Postfach ist das?</span>
-      <label class="chk"><input type="radio" name="role" value="0" checked> Altes Postfach <small>(links, von hier wird kopiert)</small></label>
-      <label class="chk"><input type="radio" name="role" value="1"> Neues Postfach <small>(rechts, hierhin wird kopiert)</small></label>
+      <span class="role-q" data-i18n="role_q"></span>
+      <label class="chk"><input type="radio" name="role" value="0" checked> <span data-i18n="role_old"></span></label>
+      <label class="chk"><input type="radio" name="role" value="1"> <span data-i18n="role_new"></span></label>
     </div>
-    <label>E-Mail-Adresse <input name="user" required autocomplete="off" placeholder="z. B. anna.meier@gmx.de"></label>
-    <label>Anbieter <select name="provider" id="provider"></select></label>
+    <label><span data-i18n="f_email"></span> <input name="user" required autocomplete="off" data-i18n-ph="ph_email"></label>
+    <label><span data-i18n="f_provider"></span> <select name="provider" id="provider"></select></label>
     <div class="provider-hint" id="provider-hint" hidden></div>
-    <label>Passwort <input name="pass" type="password" required autocomplete="new-password"></label>
+    <label><span data-i18n="f_pass"></span> <input name="pass" type="password" required autocomplete="new-password"></label>
     <details id="srv">
-      <summary>Servereinstellungen <small>(werden beim Anbieter automatisch ausgefüllt)</small></summary>
-      <label>Server <input name="host" required placeholder="imap.example.com"></label>
+      <summary data-i18n="srv_summary"></summary>
+      <label><span data-i18n="f_server"></span> <input name="host" required placeholder="imap.example.com"></label>
       <div class="row">
-        <label>Port <input name="port" type="number" value="993"></label>
-        <label class="chk"><input name="secure" type="checkbox" checked> SSL/TLS</label>
-        <label class="chk"><input name="rejectUnauthorized" type="checkbox" checked> Zertifikat prüfen</label>
+        <label><span data-i18n="f_port"></span> <input name="port" type="number" value="993"></label>
+        <label class="chk"><input name="secure" type="checkbox" checked> <span data-i18n="f_ssl"></span></label>
+        <label class="chk"><input name="rejectUnauthorized" type="checkbox" checked> <span data-i18n="f_cert"></span></label>
       </div>
-      <label>Bezeichnung <input name="label" placeholder="wird automatisch gesetzt, z. B. GMX · anna.meier@gmx.de"></label>
+      <label><span data-i18n="f_label"></span> <input name="label" data-i18n-ph="ph_label"></label>
     </details>
     <p class="err" id="account-err"></p>
     <div class="actions">
-      <button type="button" data-close>Schließen</button>
-      <button type="submit" class="primary">Verbinden &amp; speichern</button>
+      <button type="button" data-close data-i18n="btn_close"></button>
+      <button type="submit" class="primary" data-i18n="btn_connect"></button>
     </div>
   </form>
 </dialog>
@@ -67,27 +71,27 @@
 <!-- Ansicht (F3) -->
 <dialog id="dlg-view" class="wide">
   <div id="view-body"></div>
-  <div class="actions"><button data-close>Schließen (Esc)</button></div>
+  <div class="actions"><button data-close data-i18n="view_close"></button></div>
 </dialog>
 
 <!-- Sync / Mapping -->
 <dialog id="dlg-sync" class="wide">
-  <h2>Sync / Ordner-Mapping</h2>
+  <h2 data-i18n="sync_title"></h2>
   <div class="row">
-    <label>Quelle <select id="sync-src"></select></label>
-    <button type="button" id="sync-swap" title="Quelle und Ziel tauschen">⇄</button>
-    <label>Ziel <select id="sync-dst"></select></label>
-    <button type="button" id="sync-load">Ordner laden</button>
-    <button type="button" id="sync-auto">Auto-Mapping</button>
+    <label><span data-i18n="f_source"></span> <select id="sync-src"></select></label>
+    <button type="button" id="sync-swap" data-i18n-title="swap_title">⇄</button>
+    <label><span data-i18n="f_target"></span> <select id="sync-dst"></select></label>
+    <button type="button" id="sync-load" data-i18n="btn_load_folders"></button>
+    <button type="button" id="sync-auto" data-i18n="btn_automap"></button>
   </div>
-  <div class="map-wrap"><table id="map-table"><thead><tr><th><input type="checkbox" id="map-all" checked></th><th>Quellordner</th><th>Mails</th><th>→ Zielordner</th></tr></thead><tbody></tbody></table></div>
+  <div class="map-wrap"><table id="map-table"><thead><tr><th><input type="checkbox" id="map-all" checked></th><th data-i18n="th_src_folder"></th><th data-i18n="th_mails"></th><th data-i18n="th_dst_folder"></th></tr></thead><tbody></tbody></table></div>
   <div class="row">
-    <label class="chk"><input type="checkbox" id="sync-create" checked> Fehlende Zielordner anlegen</label>
-    <label class="chk"><input type="checkbox" id="sync-dry"> Dry-Run (nur analysieren)</label>
+    <label class="chk"><input type="checkbox" id="sync-create" checked> <span data-i18n="chk_create"></span></label>
+    <label class="chk"><input type="checkbox" id="sync-dry"> <span data-i18n="chk_dry"></span></label>
   </div>
   <div class="actions">
-    <button type="button" data-close>Schließen</button>
-    <button type="button" id="sync-start" class="primary">Sync starten</button>
+    <button type="button" data-close data-i18n="btn_close"></button>
+    <button type="button" id="sync-start" class="primary" data-i18n="btn_sync_start"></button>
   </div>
 </dialog>
 
@@ -98,39 +102,22 @@
   <p id="job-stats"></p>
   <pre id="job-log"></pre>
   <div class="actions">
-    <button type="button" id="job-cancel">Abbrechen</button>
-    <button type="button" data-close>Schließen</button>
+    <button type="button" id="job-cancel" data-i18n="job_cancel"></button>
+    <button type="button" data-close data-i18n="btn_close"></button>
   </div>
 </dialog>
 
 <!-- Anleitung -->
 <dialog id="dlg-guide" class="guide">
-  <h2>So ziehen Sie Ihre E-Mails um</h2>
-  <div class="guide-body">
-    <p>Mit diesem Werkzeug kopieren Sie Ihre E-Mails aus dem alten Postfach in ein neues. Sie brauchen dafür nur Ihre E-Mail-Adressen und Passwörter. <b>Im alten Postfach wird nichts gelöscht.</b></p>
-    <ol class="guide-steps">
-      <li><b>Altes Postfach verbinden.</b> Klicken Sie auf „Postfach verbinden“. Wählen Sie „Altes Postfach“, geben Sie Ihre E-Mail-Adresse ein und Ihr Passwort. Der Anbieter wird meist automatisch erkannt.</li>
-      <li><b>Neues Postfach verbinden.</b> Genauso, nur mit „Neues Postfach“.</li>
-      <li><b>Nachsehen (wenn Sie möchten).</b> Links sehen Sie das alte Postfach, rechts das neue. Doppelklick auf einen Ordner öffnet ihn. Ein Klick auf eine E-Mail markiert sie, mit „F3 Ansicht“ lesen Sie sie. Mit „F9 Download“ speichern Sie eine E-Mail auf Ihrem Computer.</li>
-      <li><b>Umziehen.</b> Klicken Sie auf „Sync / Mapping“. Die Ordner werden automatisch zugeordnet. Setzen Sie zuerst den Haken bei „Dry-Run“ und klicken Sie „Sync starten“: Dann sehen Sie, was kopiert würde, ohne dass etwas passiert. Danach Haken entfernen und noch einmal „Sync starten“.</li>
-    </ol>
-    <div class="example">
-      <b>Beispiel:</b> Anna Meier wechselt von GMX zu IONOS.
-      <ol>
-        <li>Sie erlaubt bei GMX einmal den Zugriff (GMX → Einstellungen → POP3/IMAP Abruf).</li>
-        <li>„Postfach verbinden“ → Altes Postfach → <i>anna.meier@gmx.de</i> → GMX wird erkannt → Passwort → Verbinden.</li>
-        <li>„Postfach verbinden“ → Neues Postfach → <i>anna@meier-design.de</i> → Anbieter „IONOS“ wählen → Passwort → Verbinden.</li>
-        <li>„Sync / Mapping“ → Dry-Run → prüfen → Sync starten. Fertig.</li>
-      </ol>
-    </div>
-    <p class="tip"><b>Gut zu wissen:</b> Sie können den Umzug jederzeit wiederholen. Bereits kopierte E-Mails werden erkannt und nicht doppelt kopiert. Das ist praktisch, wenn kurz vor der Umstellung noch neue E-Mails im alten Postfach ankommen.</p>
-  </div>
+  <h2 data-i18n="guide_title"></h2>
+  <div class="guide-body" data-i18n="guide_html"></div>
   <div class="actions">
-    <button type="button" data-close>Schließen</button>
-    <button type="button" class="primary" id="guide-start">Los geht's: Postfach verbinden</button>
+    <button type="button" data-close data-i18n="btn_close"></button>
+    <button type="button" class="primary" id="guide-start" data-i18n="guide_start"></button>
   </div>
 </dialog>
 
+<script src="i18n.js"></script>
 <script src="providers.js"></script>
 <script src="app.js"></script>
 </body>

@@ -7,6 +7,7 @@ const crypto = require('crypto');
 const path = require('path');
 const { ImapFlow } = require('imapflow');
 const { simpleParser } = require('mailparser');
+const { tr, langOf } = require('./messages');
 const dns = require('dns');
 const net = require('net');
 
@@ -76,7 +77,7 @@ async function withClient(acc, fn) {
 
 function getAcc(id) {
   const a = accounts.get(id);
-  if (!a) { const e = new Error('Konto nicht gefunden'); e.status = 404; throw e; }
+  if (!a) { const e = new Error('account_not_found'); e.status = 404; e.i18n = 'account_not_found'; throw e; }
   return a;
 }
 
@@ -88,7 +89,7 @@ function errText(e) {
 
 const wrap = (fn) => (req, res) => fn(req, res).catch((e) => {
   console.error(req.method, req.path, 'folder=' + JSON.stringify(req.query.folder), errText(e));
-  res.status(e.status || 500).json({ error: errText(e) });
+  res.status(e.status || 500).json({ error: e.i18n ? tr(langOf(req), e.i18n) : errText(e) });
 });
 
 app.get('/api/accounts', (req, res) => {
@@ -99,7 +100,7 @@ app.get('/api/accounts', (req, res) => {
 
 app.post('/api/accounts', wrap(async (req, res) => {
   const cfg = req.body || {};
-  if (!cfg.host || !cfg.user || !cfg.pass) throw Object.assign(new Error('host, user und pass sind Pflicht'), { status: 400 });
+  if (!cfg.host || !cfg.user || !cfg.pass) throw Object.assign(new Error('required'), { status: 400, i18n: 'required' });
   // Verbindung testen
   const c = makeClient(cfg);
   c.on('error', () => {});
@@ -171,7 +172,7 @@ async function fetchSource(a, folder, uid) {
     const lock = await c.getMailboxLock(folder, { readOnly: true });
     try {
       const m = await c.fetchOne(String(uid), { source: true }, { uid: true });
-      if (!m) throw Object.assign(new Error('Nachricht nicht gefunden'), { status: 404 });
+      if (!m) throw Object.assign(new Error('msg_not_found'), { status: 404, i18n: 'msg_not_found' });
       return m.source;
     } finally { lock.release(); }
   });
@@ -228,7 +229,7 @@ app.get('/api/accounts/:id/attachment/:uid/:idx', wrap(async (req, res) => {
   const src = await fetchSource(a, req.query.folder, req.params.uid);
   const p = await simpleParser(src);
   const att = p.attachments?.[Number(req.params.idx)];
-  if (!att) throw Object.assign(new Error('Anhang nicht gefunden'), { status: 404 });
+  if (!att) throw Object.assign(new Error('att_not_found'), { status: 404, i18n: 'att_not_found' });
   const name = att.filename || `anhang-${req.params.idx}`;
   res.set('Content-Type', att.contentType || 'application/octet-stream');
   res.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(name)}`);
@@ -249,6 +250,8 @@ function emit(job, type, data) {
   for (const l of job.listeners) l(ev);
 }
 const log = (job, msg) => emit(job, 'log', msg);
+// Übersetzte Log-Zeile in der Sprache des Nutzers
+const L = (job, key, vars) => log(job, tr(job.lang, key, vars));
 const progress = (job) => emit(job, 'progress', job.progress);
 
 app.get('/api/jobs/:id/events', (req, res) => {
@@ -296,7 +299,7 @@ async function ensureFolder(c, folder, job) {
   const f = list.find((x) => x.path === folder);
   // Existiert nur als Strukturordner (\Noselect, z. B. implizit durch Unterordner)? Dann trotzdem anlegen.
   if (f && !f.flags?.has('\\Noselect') && !f.flags?.has('\\NonExistent')) return;
-  log(job, `Lege Zielordner an: ${folder}`);
+  L(job, 'create_folder', { folder });
   await c.mailboxCreate(folder);
   try { await c.mailboxSubscribe(folder); } catch {}
 }
@@ -310,7 +313,7 @@ async function copyMessages(job, src, dst, pairs, { dryRun, createFolders, onlyU
     const plan = [];
     for (const { from, to } of pairs) {
       if (job.cancel) break;
-      log(job, `Analysiere ${from} → ${to}`);
+      L(job, 'analyse', { from, to });
       try {
         const sIdx = await folderIndex(sc, from);
         let dIdx = new Map();
@@ -318,23 +321,23 @@ async function copyMessages(job, src, dst, pairs, { dryRun, createFolders, onlyU
         const df = dstList.find((f) => f.path === to);
         const selectable = df && !df.flags?.has('\\Noselect') && !df.flags?.has('\\NonExistent');
         if (selectable) dIdx = await folderIndex(dc, to);
-        else if (!createFolders) { log(job, `  Zielordner ${to} fehlt und wird nicht angelegt – übersprungen`); continue; }
+        else if (!createFolders) { L(job, 'missing_skip', { to }); continue; }
         const missing = [];
         for (const [k, uid] of sIdx) {
           if (onlyUids && !onlyUids.has(uid)) continue;
           if (dIdx.has(k)) job.progress.skipped++;
           else missing.push(uid);
         }
-        log(job, `  Quelle: ${sIdx.size}, Ziel: ${dIdx.size}, zu kopieren: ${missing.length}`);
+        L(job, 'counts', { s: sIdx.size, d: dIdx.size, m: missing.length });
         plan.push({ from, to, missing });
         job.progress.total += missing.length;
         progress(job);
       } catch (e) {
         job.progress.errors++;
-        log(job, `  Fehler bei ${from} → ${to}: ${e.responseText || e.message} – Ordner übersprungen`);
+        L(job, 'folder_err', { from, to, e: errText(e) });
       }
     }
-    if (dryRun) { log(job, 'Dry-Run: nichts kopiert.'); return; }
+    if (dryRun) { L(job, 'dry_done'); return; }
 
     // Phase 2: kopieren (Nachricht für Nachricht, Flags und Datum bleiben erhalten)
     for (const { from, to, missing } of plan) {
@@ -342,7 +345,7 @@ async function copyMessages(job, src, dst, pairs, { dryRun, createFolders, onlyU
       // Ordner auch anlegen, wenn er leer ist (Struktur bleibt wie in der Quelle)
       if (createFolders) {
         try { await ensureFolder(dc, to, job); }
-        catch (e) { job.progress.errors++; log(job, `  Ordner ${to} konnte nicht angelegt werden: ${e.responseText || e.message}`); continue; }
+        catch (e) { job.progress.errors++; L(job, 'create_err', { to, e: errText(e) }); continue; }
       }
       if (!missing.length) continue;
       const lock = await sc.getMailboxLock(from, { readOnly: true });
@@ -356,13 +359,13 @@ async function copyMessages(job, src, dst, pairs, { dryRun, createFolders, onlyU
             job.progress.copied++;
           } catch (e) {
             job.progress.errors++;
-            log(job, `  Fehler bei UID ${uid} in ${from}: ${e.responseText || e.message}`);
+            L(job, 'uid_err', { uid, from, e: errText(e) });
           }
           job.progress.done++;
           if (job.progress.done % 10 === 0 || job.progress.done === job.progress.total) progress(job);
         }
       } finally { lock.release(); }
-      log(job, `Fertig: ${from} → ${to}`);
+      L(job, 'done_pair', { from, to });
     }
   } finally {
     try { await sc.logout(); } catch {}
@@ -370,14 +373,15 @@ async function copyMessages(job, src, dst, pairs, { dryRun, createFolders, onlyU
   }
 }
 
-function startJob(kind, fn) {
+function startJob(kind, fn, lang) {
   const job = newJob(kind);
+  job.lang = lang;
   fn(job).then(() => {
     job.status = job.cancel ? 'cancelled' : 'done';
-    log(job, `Job ${job.cancel ? 'abgebrochen' : 'abgeschlossen'}. Kopiert: ${job.progress.copied}, übersprungen (schon vorhanden): ${job.progress.skipped}, Fehler: ${job.progress.errors}`);
+    L(job, job.cancel ? 'job_cancelled' : 'job_done', job.progress);
   }).catch((e) => {
     job.status = 'failed';
-    log(job, `Job abgebrochen: ${e.responseText || e.message}`);
+    L(job, 'job_failed', { e: errText(e) });
   }).finally(() => { progress(job); emit(job, 'end', job.status); });
   return job;
 }
@@ -387,8 +391,8 @@ app.post('/api/sync', wrap(async (req, res) => {
   const { source, target, mapping, dryRun, createFolders } = req.body || {};
   const src = getAcc(source), dst = getAcc(target);
   const pairs = (mapping || []).filter((m) => m.from && m.to);
-  if (!pairs.length) throw Object.assign(new Error('Kein Mapping angegeben'), { status: 400 });
-  const job = startJob('sync', (j) => copyMessages(j, src, dst, pairs, { dryRun: !!dryRun, createFolders: createFolders !== false }));
+  if (!pairs.length) throw Object.assign(new Error('no_mapping'), { status: 400, i18n: 'no_mapping' });
+  const job = startJob('sync', (j) => copyMessages(j, src, dst, pairs, { dryRun: !!dryRun, createFolders: createFolders !== false }), langOf(req));
   res.json({ jobId: job.id });
 }));
 
@@ -398,7 +402,7 @@ app.post('/api/copy', wrap(async (req, res) => {
   const src = getAcc(source), dst = getAcc(target);
   const job = startJob('copy', (j) => copyMessages(j, src, dst, [{ from: fromFolder, to: toFolder }], {
     dryRun: false, createFolders: true, onlyUids: new Set((uids || []).map(Number)),
-  }));
+  }), langOf(req));
   res.json({ jobId: job.id });
 }));
 

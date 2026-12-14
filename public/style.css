@@ -199,3 +199,8 @@ dialog.guide { max-width: 720px; }
   .steps .next-btn { width: 100%; margin: 6px 0 0; }
   .help-btn { padding: 2px 12px; }
 }
+
+/* Sprachauswahl */
+.topbar select.lang { margin-left: auto; min-height: 28px; padding: 2px 8px; background: transparent; color: #fff; border-color: #8d99a8; font-weight: 700; }
+.topbar select.lang option { color: var(--c-text); }
+.topbar select.lang + .help-btn { margin-left: 0; }
