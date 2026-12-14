@@ -7,6 +7,14 @@ const crypto = require('crypto');
 const path = require('path');
 const { ImapFlow } = require('imapflow');
 const { simpleParser } = require('mailparser');
+const dns = require('dns');
+const net = require('net');
+
+// Docker-Container haben oft kein IPv6. Node probiert sonst IPv6/IPv4 im Wechsel mit nur 250 ms
+// pro Versuch und scheitert mit "AggregateError" (z. B. bei imap.gmail.com). Daher: IPv4 zuerst,
+// kein Adresswechsel.
+dns.setDefaultResultOrder('ipv4first');
+net.setDefaultAutoSelectFamily(false);
 
 const PORT = process.env.PORT || 8080;
 const AUTH_USER = process.env.BASIC_AUTH_USER || '';
@@ -42,6 +50,11 @@ function makeClient(cfg) {
     tls: { rejectUnauthorized: cfg.rejectUnauthorized !== false },
     logger: false,
     disableAutoIdle: true,
+    // Kurze Timeouts: ein nicht erreichbarer IMAP-Server soll schnell einen Fehler liefern,
+    // statt die HTTP-Anfrage hängen zu lassen (sonst 504 am Reverse Proxy).
+    connectionTimeout: 15000,
+    greetingTimeout: 15000,
+    socketTimeout: 300000,
   });
 }
 
@@ -67,8 +80,15 @@ function getAcc(id) {
   return a;
 }
 
+// Fehlertext mit echter Ursache (AggregateError hat keine eigene Message, nur Unterfehler)
+function errText(e) {
+  if (e?.errors?.length) return e.errors.map((x) => `${x.code || ''} ${x.address || ''}:${x.port || ''} ${x.message || ''}`.trim()).join('; ');
+  return e?.responseText || e?.message || e?.code || String(e);
+}
+
 const wrap = (fn) => (req, res) => fn(req, res).catch((e) => {
-  res.status(e.status || 500).json({ error: e.responseText || e.message || String(e) });
+  console.error(req.method, req.path, errText(e));
+  res.status(e.status || 500).json({ error: errText(e) });
 });
 
 app.get('/api/accounts', (req, res) => {
