@@ -204,3 +204,14 @@ dialog.guide { max-width: 720px; }
 .topbar select.lang { margin-left: auto; min-height: 28px; padding: 2px 8px; background: transparent; color: #fff; border-color: #8d99a8; font-weight: 700; }
 .topbar select.lang option { color: var(--c-text); }
 .topbar select.lang + .help-btn { margin-left: 0; }
+
+/* Merken, Ergebnis pro Ordner, Gmail-Sammelordner */
+label.remember { align-items: flex-start !important; margin: 4px 0 12px !important; }
+label.remember small { color: var(--c-text-muted); }
+#map-table small.virt { color: #8d6708; }
+#job-summary { margin: 4px 20px 8px; max-height: 30%; overflow: auto; border: 1px solid var(--c-border-divider); border-radius: 8px; padding: 8px 12px; font-size: 13px; }
+#job-summary table { width: 100%; border-collapse: collapse; margin-top: 6px; }
+#job-summary td { padding: 3px 6px; border-top: 1px solid var(--c-border-divider); }
+#job-summary td:last-child { text-align: right; white-space: nowrap; }
+#job-summary .st-ok td:last-child { color: var(--c-success); font-weight: 700; }
+#job-summary .st-incomplete td:last-child, #job-summary .st-failed td:last-child, #job-summary .st-quota td:last-child { color: var(--c-error); font-weight: 700; }

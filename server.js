@@ -89,26 +89,66 @@ function errText(e) {
 
 const wrap = (fn) => (req, res) => fn(req, res).catch((e) => {
   console.error(req.method, req.path, 'folder=' + JSON.stringify(req.query.folder), errText(e));
-  res.status(e.status || 500).json({ error: e.i18n ? tr(langOf(req), e.i18n) : errText(e) });
+  res.status(e.status || 500).json({ error: e.i18n ? tr(langOf(req), e.i18n) : errText(e), invalid: !!e.invalid });
 });
 
 app.get('/api/accounts', (req, res) => {
   res.json([...accounts.values()].map((a) => ({
-    id: a.id, label: a.label, host: a.cfg.host, user: a.cfg.user,
+    id: a.id, label: a.label, host: a.cfg.host, user: a.cfg.user, port: String(a.cfg.port || ''),
   })));
 });
 
-app.post('/api/accounts', wrap(async (req, res) => {
-  const cfg = req.body || {};
+// ---------- Zugangsdaten im Browser merken ----------
+// Der Browser bekommt nur einen verschlüsselten Block (AES-256-GCM). Den Schlüssel kennt nur der Server
+// (APP_SECRET). Der Browser-Speicher allein ist damit wertlos; der Server speichert nichts auf Platte.
+const APP_SECRET = process.env.APP_SECRET || '';
+const KEY = APP_SECRET ? crypto.createHash('sha256').update(APP_SECRET).digest() : null;
+const CFG_FIELDS = ['host', 'port', 'secure', 'user', 'pass', 'rejectUnauthorized', 'label'];
+
+function seal(cfg) {
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv('aes-256-gcm', KEY, iv);
+  const data = Buffer.concat([c.update(JSON.stringify(cfg), 'utf8'), c.final()]);
+  return Buffer.concat([iv, c.getAuthTag(), data]).toString('base64url');
+}
+function unseal(token) {
+  const b = Buffer.from(String(token), 'base64url');
+  const d = crypto.createDecipheriv('aes-256-gcm', KEY, b.subarray(0, 12));
+  d.setAuthTag(b.subarray(12, 28));
+  return JSON.parse(Buffer.concat([d.update(b.subarray(28)), d.final()]).toString('utf8'));
+}
+
+app.get('/api/config', (req, res) => res.json({ remember: !!KEY }));
+
+// Legt ein Konto an (Verbindung wird getestet). Gibt es dasselbe Postfach schon, wird es wiederverwendet.
+async function createAccount(input) {
+  const cfg = Object.fromEntries(CFG_FIELDS.filter((k) => input[k] !== undefined).map((k) => [k, input[k]]));
   if (!cfg.host || !cfg.user || !cfg.pass) throw Object.assign(new Error('required'), { status: 400, i18n: 'required' });
-  // Verbindung testen
+  const same = [...accounts.values()].find((a) => a.cfg.host === cfg.host && a.cfg.user === cfg.user && String(a.cfg.port) === String(cfg.port));
+  if (same) return same;
   const c = makeClient(cfg);
   c.on('error', () => {});
   await c.connect();
   const id = crypto.randomUUID();
   const acc = { id, label: cfg.label || `${cfg.user}@${cfg.host}`, cfg, client: c, queue: Promise.resolve() };
   accounts.set(id, acc);
-  res.json({ id, label: acc.label });
+  return acc;
+}
+
+app.post('/api/accounts', wrap(async (req, res) => {
+  const body = req.body || {};
+  const acc = await createAccount(body);
+  const out = { id: acc.id, label: acc.label };
+  if (body.remember && KEY) out.token = seal(acc.cfg);
+  res.json(out);
+}));
+
+app.post('/api/accounts/restore', wrap(async (req, res) => {
+  if (!KEY) throw Object.assign(new Error('remember_off'), { status: 501, i18n: 'remember_off' });
+  let cfg;
+  try { cfg = unseal(req.body?.token); } catch { throw Object.assign(new Error('restore_failed'), { status: 400, i18n: 'restore_failed', invalid: true }); }
+  const acc = await createAccount(cfg);
+  res.json({ id: acc.id, label: acc.label, host: acc.cfg.host, user: acc.cfg.user });
 }));
 
 app.delete('/api/accounts/:id', wrap(async (req, res) => {
@@ -128,6 +168,7 @@ async function listFolders(client) {
     parent: f.parentPath || '',
     specialUse: f.specialUse || null,
     noselect: f.flags?.has('\\Noselect') || false,
+    flags: [...(f.flags || [])],
     messages: f.status?.messages ?? null,
   })).sort((a, b) => a.path.localeCompare(b.path));
 }
@@ -240,13 +281,13 @@ app.get('/api/accounts/:id/attachment/:uid/:idx', wrap(async (req, res) => {
 const jobs = new Map(); // id -> { id, status, log[], progress, listeners:Set, cancel }
 
 function newJob(kind) {
-  const job = { id: crypto.randomUUID(), kind, status: 'running', log: [], progress: { done: 0, total: 0, copied: 0, skipped: 0, errors: 0 }, listeners: new Set(), cancel: false };
+  const job = { id: crypto.randomUUID(), kind, status: 'running', log: [], progress: { total: 0, copied: 0, skipped: 0, errors: 0, bytesTotal: 0, bytesDone: 0 }, listeners: new Set(), cancel: false };
   jobs.set(job.id, job);
   return job;
 }
 function emit(job, type, data) {
   const ev = { type, data, t: Date.now() };
-  if (type === 'log') { job.log.push(ev); if (job.log.length > 2000) job.log.shift(); }
+  if (type === 'log' || type === 'summary') { job.log.push(ev); if (job.log.length > 2000) job.log.shift(); }
   for (const l of job.listeners) l(ev);
 }
 const log = (job, msg) => emit(job, 'log', msg);
@@ -273,6 +314,25 @@ app.post('/api/jobs/:id/cancel', (req, res) => {
   res.json({ ok: true });
 });
 
+// ---------- Sync-Kern nach dem rsync-Prinzip ----------
+// Kein gespeicherter Zustand: Jeder Durchgang vergleicht Quelle und Ziel neu und kopiert nur, was fehlt.
+// Abbruch, Verbindungsverlust oder Neustart sind deshalb unkritisch: Der nächste Durchgang macht weiter.
+const MAX_ROUNDS = 3;       // Kopier-Durchgänge pro Ordner (danach folgt immer ein abschließender Vergleich)
+const MAX_CONN_FAILS = 4;   // Verbindungsabbrüche pro Ordner, bevor er als fehlgeschlagen gilt
+const MAX_ERR_LINES = 30;   // Einzelfehler im Log, danach nur noch gezählt
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const size = (b) => (b < 1048576 ? `${Math.ceil(b / 1024)} KB` : b < 1073741824 ? `${(b / 1048576).toFixed(1)} MB` : `${(b / 1073741824).toFixed(2)} GB`);
+
+// Gmail-Tageslimits per IMAP: 2500 MB Download, 500 MB Upload (mit Sicherheitsabstand).
+// Gezählt wird nur in diesem Prozess – eine Schätzung, kein exakter Wert von Google.
+const GMAIL_LIMIT = { down: 2400 * 1048576, up: 480 * 1048576 };
+const isGmail = (cfg) => /(^|\.)(gmail|googlemail)\.com$/i.test(cfg.host || '');
+const usage = new Map();
+const useKey = (dir, cfg) => `${dir}|${cfg.host}|${cfg.user}|${new Date().toISOString().slice(0, 10)}`;
+const used = (dir, cfg) => usage.get(useKey(dir, cfg)) || 0;
+const addUse = (dir, cfg, n) => usage.set(useKey(dir, cfg), used(dir, cfg) + n);
+class QuotaStop extends Error { constructor(dir) { super('quota ' + dir); this.dir = dir; } }
+
 // Schlüssel zur Dublettenerkennung: Message-ID, sonst Hash aus Datum+Betreff+Größe (wie imapsync).
 function keyFor(msgIdHeader, envelope, size) {
   const m = /message-id:\s*(<[^>]+>|\S+)/i.exec(msgIdHeader || '');
@@ -281,95 +341,180 @@ function keyFor(msgIdHeader, envelope, size) {
   return 'h:' + crypto.createHash('sha1').update(raw).digest('hex');
 }
 
+// Index eines Ordners: Schlüssel -> [UIDs] (mehrere bei gleicher Message-ID) und Größe je UID
 async function folderIndex(c, folder) {
-  // liefert Map key -> uid für einen Ordner
-  const idx = new Map();
+  const keys = new Map(), sizes = new Map();
+  if (folder == null) return { keys, sizes };
   const lock = await c.getMailboxLock(folder, { readOnly: true });
   try {
-    if (!c.mailbox.exists) return idx;
+    if (!c.mailbox.exists) return { keys, sizes };
     for await (const m of c.fetch('1:*', { uid: true, envelope: true, size: true, headers: ['message-id'] })) {
-      idx.set(keyFor(m.headers?.toString(), m.envelope, m.size), m.uid);
+      const k = keyFor(m.headers?.toString(), m.envelope, m.size);
+      if (!keys.has(k)) keys.set(k, []);
+      keys.get(k).push(m.uid);
+      sizes.set(m.uid, m.size || 0);
     }
   } finally { lock.release(); }
-  return idx;
+  return { keys, sizes };
+}
+
+// Was fehlt im Ziel? Gezählt pro Schlüssel: 2× in der Quelle, 1× im Ziel → 1 kopieren.
+function diff(sIdx, dIdx, onlyUids) {
+  const missing = []; let bytes = 0, present = 0;
+  for (const [k, uids] of sIdx.keys) {
+    const have = dIdx.keys.get(k)?.length || 0;
+    uids.forEach((uid, i) => {
+      if (onlyUids && !onlyUids.has(uid)) return;
+      if (i < have) { present++; return; }
+      missing.push(uid); bytes += sIdx.sizes.get(uid) || 0;
+    });
+  }
+  return { missing, bytes, present };
+}
+
+async function isSelectable(c, folder) {
+  const f = (await c.list()).find((x) => x.path === folder);
+  return !!f && !f.flags?.has('\\Noselect') && !f.flags?.has('\\NonExistent');
 }
 
 async function ensureFolder(c, folder, job) {
-  const list = await c.list();
-  const f = list.find((x) => x.path === folder);
-  // Existiert nur als Strukturordner (\Noselect, z. B. implizit durch Unterordner)? Dann trotzdem anlegen.
-  if (f && !f.flags?.has('\\Noselect') && !f.flags?.has('\\NonExistent')) return;
+  if (await isSelectable(c, folder)) return;
+  // Fehlt ganz oder existiert nur als Strukturordner (\Noselect)? Dann anlegen.
   L(job, 'create_folder', { folder });
   await c.mailboxCreate(folder);
   try { await c.mailboxSubscribe(folder); } catch {}
 }
 
-async function copyMessages(job, src, dst, pairs, { dryRun, createFolders, onlyUids }) {
-  const sc = makeClient(src.cfg); sc.on('error', () => {});
-  const dc = makeClient(dst.cfg); dc.on('error', () => {});
-  await sc.connect(); await dc.connect();
+// Eigene Verbindungen pro Job, werden bei Bedarf neu aufgebaut
+function connections(src, dst) {
+  const st = { s: null, d: null };
+  const cfg = { s: src.cfg, d: dst.cfg };
+  return {
+    async get(w) {
+      if (!st[w] || !st[w].usable) {
+        try { st[w]?.close(); } catch {}
+        st[w] = null;
+        const c = makeClient(cfg[w]); c.on('error', () => {});
+        await c.connect();
+        st[w] = c;
+      }
+      return st[w];
+    },
+    broken: () => ['s', 'd'].some((w) => st[w] && !st[w].usable),
+    drop() { for (const w of ['s', 'd']) { try { st[w]?.close(); } catch {} st[w] = null; } },
+    async close() { for (const w of ['s', 'd']) { try { await st[w]?.logout(); } catch {} } },
+  };
+}
+
+// Kopiert die angegebenen UIDs. Bei Verbindungsverlust wird der Fehler nach oben gereicht.
+async function copyUids(job, cn, src, dst, from, to, uids, res) {
+  const sc = await cn.get('s'), dc = await cn.get('d');
+  const gS = isGmail(src.cfg), gD = isGmail(dst.cfg);
+  const lock = await sc.getMailboxLock(from, { readOnly: true });
   try {
-    // Phase 1: Abgleich – was fehlt im Ziel?
-    const plan = [];
-    for (const { from, to } of pairs) {
-      if (job.cancel) break;
-      L(job, 'analyse', { from, to });
+    for (const uid of uids) {
+      if (job.cancel) return;
+      if (gS && used('down', src.cfg) >= GMAIL_LIMIT.down) throw new QuotaStop('down');
+      if (gD && used('up', dst.cfg) >= GMAIL_LIMIT.up) throw new QuotaStop('up');
       try {
-        const sIdx = await folderIndex(sc, from);
-        let dIdx = new Map();
-        const dstList = await dc.list();
-        const df = dstList.find((f) => f.path === to);
-        const selectable = df && !df.flags?.has('\\Noselect') && !df.flags?.has('\\NonExistent');
-        if (selectable) dIdx = await folderIndex(dc, to);
-        else if (!createFolders) { L(job, 'missing_skip', { to }); continue; }
-        const missing = [];
-        for (const [k, uid] of sIdx) {
-          if (onlyUids && !onlyUids.has(uid)) continue;
-          if (dIdx.has(k)) job.progress.skipped++;
-          else missing.push(uid);
-        }
-        L(job, 'counts', { s: sIdx.size, d: dIdx.size, m: missing.length });
-        plan.push({ from, to, missing });
-        job.progress.total += missing.length;
-        progress(job);
+        const m = await sc.fetchOne(String(uid), { source: true, flags: true, internalDate: true }, { uid: true });
+        if (!m) continue; // in der Quelle inzwischen gelöscht
+        const flags = [...(m.flags || [])].filter((f) => f !== '\\Recent');
+        await dc.append(to, m.source, flags, m.internalDate);
+        addUse('down', src.cfg, m.source.length); addUse('up', dst.cfg, m.source.length);
+        job.progress.copied++; job.progress.bytesDone += m.source.length; res.copied++;
       } catch (e) {
+        if (!sc.usable || !dc.usable) throw e; // Verbindung weg → äußere Schleife verbindet neu
         job.progress.errors++;
-        L(job, 'folder_err', { from, to, e: errText(e) });
+        if (job.errLines < MAX_ERR_LINES) L(job, 'uid_err', { uid, from, e: errText(e) });
+        else if (job.errLines === MAX_ERR_LINES) L(job, 'err_quiet');
+        job.errLines++;
+      }
+      if (job.progress.copied % 10 === 0) progress(job);
+    }
+  } finally { try { lock.release(); } catch {} }
+  progress(job);
+}
+
+// Ein Ordner: vergleichen → kopieren → vergleichen, bis nichts mehr fehlt oder kein Fortschritt mehr
+async function syncFolder(job, cn, src, dst, { from, to }, opts) {
+  const res = { from, to, status: 'ok', missing: 0, copied: 0, bytes: 0 };
+  let lastMissing = Infinity, connFails = 0, first = true, copyRounds = 0;
+  L(job, 'analyse', { from, to });
+  while (!job.cancel) {
+    try {
+      const sc = await cn.get('s'), dc = await cn.get('d');
+      const sIdx = await folderIndex(sc, from);
+      const dSel = await isSelectable(dc, to);
+      if (!dSel && !opts.createFolders) { L(job, 'missing_skip', { to }); res.status = 'skipped'; return res; }
+      const dIdx = await folderIndex(dc, dSel ? to : null);
+      const { missing, bytes, present } = diff(sIdx, dIdx, opts.onlyUids);
+      res.missing = missing.length;
+      if (first) {
+        first = false; res.bytes = bytes;
+        job.progress.total += missing.length; job.progress.skipped += present; job.progress.bytesTotal += bytes;
+        L(job, 'counts', { s: sIdx.sizes.size, d: dIdx.sizes.size, m: missing.length, size: size(bytes) });
+        progress(job);
+      }
+      if (opts.dryRun) { res.status = 'dry'; return res; }
+      if (!dSel) await ensureFolder(dc, to, job); // auch leere Ordner anlegen
+      if (!missing.length) { res.status = 'ok'; return res; }
+      if (copyRounds >= MAX_ROUNDS || missing.length >= lastMissing) {
+        res.status = 'incomplete'; L(job, 'incomplete', { from, to, m: missing.length }); return res;
+      }
+      if (copyRounds > 0) L(job, 'retry_round', { from, m: missing.length });
+      lastMissing = missing.length; copyRounds++;
+      await copyUids(job, cn, src, dst, from, to, missing, res);
+    } catch (e) {
+      if (e instanceof QuotaStop) throw e;
+      if (e.authenticationFailed) throw e; // falsches Passwort: Wiederholen hilft nicht
+      if (!cn.broken() && e.responseStatus) {
+        // Server hat klar abgelehnt (z. B. Ordner unbekannt) – kein Verbindungsproblem
+        L(job, 'folder_err', { from, to, e: errText(e) }); res.status = 'failed'; return res;
+      }
+      connFails++;
+      if (connFails >= MAX_CONN_FAILS) { L(job, 'folder_err', { from, to, e: errText(e) }); res.status = 'failed'; res.connLost = true; return res; }
+      L(job, 'conn_lost', { from, e: errText(e), n: connFails, max: MAX_CONN_FAILS - 1 });
+      cn.drop();
+      await sleep(5000 * 2 ** (connFails - 1)); // 5 s, 10 s, 20 s
+    }
+  }
+  res.status = 'cancelled';
+  return res;
+}
+
+async function syncJob(job, src, dst, pairs, opts) {
+  const cn = connections(src, dst);
+  const summary = [];
+  let stop = null, failedInRow = 0;
+  job.errLines = 0;
+  try {
+    for (const pair of pairs) {
+      if (job.cancel || stop) { summary.push({ ...pair, status: job.cancel ? 'cancelled' : 'pending' }); continue; }
+      try {
+        const r = await syncFolder(job, cn, src, dst, pair, opts);
+        summary.push(r);
+        // Zwei Ordner hintereinander wegen Verbindungsproblemen gescheitert → Job anhalten statt weiter warten
+        failedInRow = r.connLost ? failedInRow + 1 : 0;
+        if (failedInRow >= 2) { stop = 'conn'; L(job, 'abort_conn'); }
+      } catch (e) {
+        if (!(e instanceof QuotaStop)) throw e;
+        stop = 'quota';
+        L(job, e.dir === 'down' ? 'quota_down' : 'quota_up');
+        summary.push({ ...pair, status: 'quota' });
       }
     }
-    if (dryRun) { L(job, 'dry_done'); return; }
-
-    // Phase 2: kopieren (Nachricht für Nachricht, Flags und Datum bleiben erhalten)
-    for (const { from, to, missing } of plan) {
-      if (job.cancel) continue;
-      // Ordner auch anlegen, wenn er leer ist (Struktur bleibt wie in der Quelle)
-      if (createFolders) {
-        try { await ensureFolder(dc, to, job); }
-        catch (e) { job.progress.errors++; L(job, 'create_err', { to, e: errText(e) }); continue; }
-      }
-      if (!missing.length) continue;
-      const lock = await sc.getMailboxLock(from, { readOnly: true });
-      try {
-        for (const uid of missing) {
-          if (job.cancel) break;
-          try {
-            const m = await sc.fetchOne(String(uid), { source: true, flags: true, internalDate: true }, { uid: true });
-            const flags = [...(m.flags || [])].filter((f) => f !== '\\Recent');
-            await dc.append(to, m.source, flags, m.internalDate);
-            job.progress.copied++;
-          } catch (e) {
-            job.progress.errors++;
-            L(job, 'uid_err', { uid, from, e: errText(e) });
-          }
-          job.progress.done++;
-          if (job.progress.done % 10 === 0 || job.progress.done === job.progress.total) progress(job);
-        }
-      } finally { lock.release(); }
-      L(job, 'done_pair', { from, to });
+    if (opts.dryRun) {
+      const b = job.progress.bytesTotal;
+      L(job, 'dry_total', { m: job.progress.total, size: size(b) });
+      const days = Math.max(isGmail(src.cfg) ? Math.ceil(b / GMAIL_LIMIT.down) : 0, isGmail(dst.cfg) ? Math.ceil(b / GMAIL_LIMIT.up) : 0);
+      if (days > 1) L(job, 'gmail_days', { days });
+      L(job, 'dry_done');
     }
   } finally {
-    try { await sc.logout(); } catch {}
-    try { await dc.logout(); } catch {}
+    await cn.close();
+    job.summary = summary;
+    emit(job, 'summary', summary);
   }
 }
 
@@ -378,7 +523,9 @@ function startJob(kind, fn, lang) {
   job.lang = lang;
   fn(job).then(() => {
     job.status = job.cancel ? 'cancelled' : 'done';
-    L(job, job.cancel ? 'job_cancelled' : 'job_done', job.progress);
+    const sm = job.summary || [];
+    if (sm.length && sm.every((x) => x.status === 'dry')) return; // Probelauf: „Dry-Run: nichts kopiert“ genügt
+    L(job, job.cancel ? 'job_cancelled' : 'job_done', { ...job.progress, ok: sm.filter((x) => x.status === 'ok').length, folders: sm.length });
   }).catch((e) => {
     job.status = 'failed';
     L(job, 'job_failed', { e: errText(e) });
@@ -392,7 +539,7 @@ app.post('/api/sync', wrap(async (req, res) => {
   const src = getAcc(source), dst = getAcc(target);
   const pairs = (mapping || []).filter((m) => m.from && m.to);
   if (!pairs.length) throw Object.assign(new Error('no_mapping'), { status: 400, i18n: 'no_mapping' });
-  const job = startJob('sync', (j) => copyMessages(j, src, dst, pairs, { dryRun: !!dryRun, createFolders: createFolders !== false }), langOf(req));
+  const job = startJob('sync', (j) => syncJob(j, src, dst, pairs, { dryRun: !!dryRun, createFolders: createFolders !== false }), langOf(req));
   res.json({ jobId: job.id });
 }));
 
@@ -400,7 +547,7 @@ app.post('/api/sync', wrap(async (req, res) => {
 app.post('/api/copy', wrap(async (req, res) => {
   const { source, target, fromFolder, toFolder, uids } = req.body || {};
   const src = getAcc(source), dst = getAcc(target);
-  const job = startJob('copy', (j) => copyMessages(j, src, dst, [{ from: fromFolder, to: toFolder }], {
+  const job = startJob('copy', (j) => syncJob(j, src, dst, [{ from: fromFolder, to: toFolder }], {
     dryRun: false, createFolders: true, onlyUids: new Set((uids || []).map(Number)),
   }), langOf(req));
   res.json({ jobId: job.id });

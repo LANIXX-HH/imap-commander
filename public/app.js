@@ -2,13 +2,14 @@
 
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const fmtBytes = (b) => (b < 1048576 ? `${Math.ceil(b / 1024)} KB` : b < 1073741824 ? `${(b / 1048576).toFixed(1)} MB` : `${(b / 1073741824).toFixed(2)} GB`);
 const fmtSize = (n) => n == null ? '' : n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' K' : (n / 1048576).toFixed(1) + ' M';
 const fmtDate = (d) => d ? new Date(d).toLocaleString(t('locale'), { day: '2-digit', month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
 
 async function api(url, opts = {}) {
   const r = await fetch(url, { headers: { 'Content-Type': 'application/json', 'X-Lang': LANG }, ...opts, body: opts.body ? JSON.stringify(opts.body) : undefined });
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || r.statusText);
+  if (!r.ok) throw Object.assign(new Error(j.error || r.statusText), { invalid: !!j.invalid });
   return j;
 }
 
@@ -92,6 +93,7 @@ function render(p) {
       <button class="primary" type="button">${t(p.i === 0 ? 'connect_old' : 'connect_new')}</button>
       <p><a href="#" data-guide>${t('how_works')}</a></p></div>`;
     $('button', p.list).onclick = () => openAccounts(p.i);
+    if (p.restoreError) $('.empty', p.list).insertAdjacentHTML('afterbegin', `<p class="err">${esc(p.restoreError)}</p>`);
     $('[data-guide]', p.list).onclick = (e) => { e.preventDefault(); openGuide(); };
     updateStatus(p);
     return;
@@ -246,7 +248,7 @@ async function copySelected() {
 function runJob(jobId, title, onEnd) {
   const d = $('#dlg-job');
   $('#job-title').textContent = title;
-  $('#job-log').textContent = ''; $('#job-stats').textContent = '';
+  $('#job-log').textContent = ''; $('#job-stats').textContent = ''; $('#job-summary').hidden = true; $('#job-summary').innerHTML = '';
   $('#job-bar').value = 0; $('#job-bar').max = 1;
   $('#job-cancel').disabled = false;
   $('#job-cancel').onclick = () => fetch(`/api/jobs/${jobId}/cancel`, { method: 'POST' });
@@ -257,9 +259,10 @@ function runJob(jobId, title, onEnd) {
     if (ev.type === 'log') { const l = $('#job-log'); l.textContent += `[${new Date(ev.t).toLocaleTimeString(t('locale'))}] ${ev.data}\n`; l.scrollTop = l.scrollHeight; }
     if (ev.type === 'progress') {
       const s = ev.data;
-      $('#job-bar').max = Math.max(1, s.total); $('#job-bar').value = s.done;
-      $('#job-stats').textContent = t('job_stats', s);
+      $('#job-bar').max = Math.max(1, s.total); $('#job-bar').value = s.copied;
+      $('#job-stats').textContent = t('job_stats', { ...s, sizeDone: fmtBytes(s.bytesDone), sizeTotal: fmtBytes(s.bytesTotal) });
     }
+    if (ev.type === 'summary') renderSummary(ev.data);
     if (ev.type === 'end') { es.close(); $('#job-cancel').disabled = true; onEnd?.(); }
   };
 }
@@ -268,8 +271,14 @@ function runJob(jobId, title, onEnd) {
 async function refreshAccounts() {
   accounts = await api('/api/accounts');
   fillAccountSelects();
-  $('#account-list').innerHTML = accounts.length ? accounts.map((a) => `<li><span>${esc(a.label)} <small>(${esc(a.user)} @ ${esc(a.host)})</small></span><button data-del="${a.id}">${t('acc_remove')}</button></li>`).join('') : `<li>${t('acc_none')}</li>`;
+  const offline = loadSaved().filter((e) => !accounts.some((a) => sameBox(a, e)));
+  const rows = accounts.map((a) => `<li><span>${esc(a.label)} <small>(${esc(a.user)} @ ${esc(a.host)})</small></span><button data-del="${a.id}">${t('acc_remove')}</button></li>`)
+    .concat(offline.map((e, i) => `<li><span>${esc(e.label)} <small>(${t('saved_offline')})</small></span><button data-forget="${i}">${t('acc_forget')}</button></li>`));
+  $('#account-list').innerHTML = rows.length ? rows.join('') : `<li>${t('acc_none')}</li>`;
+  $('#account-list').querySelectorAll('[data-forget]').forEach((b) => b.onclick = () => { forgetEntry(offline[+b.dataset.forget]); refreshAccounts(); });
   $('#account-list').querySelectorAll('[data-del]').forEach((b) => b.onclick = async () => {
+    const acc = accounts.find((x) => x.id === b.dataset.del);
+    if (acc) forgetEntry(acc);
     await api('/api/accounts/' + b.dataset.del, { method: 'DELETE' });
     panels.forEach((p) => { if (p.accountId === b.dataset.del) { p.accountId = ''; loadFolders(p); } });
     await refreshAccounts(); renderSteps();
@@ -280,7 +289,7 @@ $('#account-form').onsubmit = async (ev) => {
   ev.preventDefault();
   const f = ev.target, btn = $('button[type=submit]', f);
   const body = Object.fromEntries(new FormData(f));
-  body.secure = f.secure.checked; body.rejectUnauthorized = f.rejectUnauthorized.checked;
+  body.secure = f.secure.checked; body.rejectUnauthorized = f.rejectUnauthorized.checked; body.remember = f.remember.checked;
   const role = Number(body.role || 0);
   const prov = PROVIDERS.find((x) => x.id === body.provider);
   if (!body.label) body.label = `${t(role === 0 ? 'label_old' : 'label_new')} · ${prov && prov.id !== 'other' ? prov.name.split(' (')[0] + ' · ' : ''}${body.user}`;
@@ -288,10 +297,11 @@ $('#account-form').onsubmit = async (ev) => {
   $('#account-err').textContent = ''; btn.disabled = true; btn.textContent = t('btn_connecting');
   try {
     const r = await api('/api/accounts', { method: 'POST', body });
+    if (r.token) saveEntry({ token: r.token, host: body.host, user: body.user, port: String(body.port || ''), label: r.label, role });
     f.reset(); setProvider('');
     await refreshAccounts();
     const tp = panels[role];
-    tp.accountId = r.id; tp.sel.value = r.id; tp.folder = ''; tp.opened = false; loadFolders(tp);
+    tp.restoreError = ''; tp.accountId = r.id; tp.sel.value = r.id; tp.folder = ''; tp.opened = false; loadFolders(tp);
     renderSteps();
     $('#dlg-accounts').close();
   } catch (e) { $('#account-err').textContent = e.message; }
@@ -350,6 +360,37 @@ function renderSteps() {
 function openGuide() { $('#dlg-guide').showModal(); try { localStorage.setItem('ic_guide_seen', '1'); } catch {} }
 $('#guide-start').onclick = () => { $('#dlg-guide').close(); if (panels[0].accountId && panels[1].accountId) openSync(); else openAccounts(); };
 
+// ---------- Gemerkte Postfächer (verschlüsselt, Schlüssel nur auf dem Server) ----------
+let canRemember = false;
+const loadSaved = () => { try { return JSON.parse(localStorage.getItem('ic_saved') || '[]'); } catch { return []; } };
+const storeSaved = (list) => { try { localStorage.setItem('ic_saved', JSON.stringify(list)); } catch {} };
+const sameBox = (a, b) => a.host === b.host && a.user === b.user && String(a.port || '') === String(b.port || '');
+function saveEntry(e) { storeSaved([...loadSaved().filter((x) => !sameBox(x, e)), e]); }
+function forgetEntry(e) { storeSaved(loadSaved().filter((x) => !sameBox(x, e))); }
+
+async function restoreSaved() {
+  for (const e of loadSaved()) {
+    try {
+      const r = await api('/api/accounts/restore', { method: 'POST', body: { token: e.token } });
+      const p = panels[e.role ?? 0];
+      if (p && !p.accountId) { p.accountId = r.id; p.folder = ''; p.opened = false; }
+    } catch (err) {
+      if (err.invalid) forgetEntry(e); // Schlüssel geändert: Eintrag ist wertlos
+      else { const p = panels[e.role ?? 0]; if (p) p.restoreError = t('restore_err', { label: e.label, e: err.message }); }
+    }
+  }
+}
+
+// Gmail-Sammelordner (Alle Nachrichten, Markiert, Wichtig, Spam) enthalten Kopien → standardmäßig nicht syncen
+const isVirtual = (f) => ['\\All', '\\Flagged', '\\Important', '\\Junk'].includes(f.specialUse) || (f.flags || []).some((x) => x === '\\All' || x === '\\Important');
+
+function renderSummary(list) {
+  const box = $('#job-summary');
+  const label = (x) => t(x.status === 'dry' && !x.missing ? 'st_dry_none' : 'st_' + x.status, { m: x.missing, size: fmtBytes(x.bytes || 0) });
+  box.innerHTML = `<b>${t('sum_title')}</b><table>${list.map((x) => `<tr class="st-${x.status === 'dry' && !x.missing ? 'ok' : x.status}"><td>${esc(x.from)} → ${esc(x.to)}</td><td>${esc(label(x))}</td></tr>`).join('')}</table>`;
+  box.hidden = !list.length;
+}
+
 // ---------- Sync / Mapping ----------
 let syncSrc = [], syncDst = [];
 function openSync() {
@@ -398,11 +439,12 @@ function autoMap() {
   const dstOpts = syncDst.filter((d) => !d.noselect).map((d) => d.path);
   tb.innerHTML = syncSrc.filter((f) => !f.noselect).map((f, k) => {
     const s = suggest(f);
+    const virt = isVirtual(f);
     const isNew = !dstOpts.includes(s);
     const opts = [`<option value="">${t('no_sync')}</option>`, ...dstOpts.map((d) => `<option ${d === s ? 'selected' : ''} value="${esc(d)}">${esc(d)}</option>`)];
     if (isNew) opts.push(`<option selected value="${esc(s)}">${t('new_prefix')}${esc(s)}</option>`);
     opts.push(`<option value="__custom">${t('other_new')}</option>`);
-    return `<tr class="${isNew ? 'new' : ''}"><td><input type="checkbox" checked></td><td data-from="${esc(f.path)}">${esc(f.path)}${f.specialUse ? ` <small>${esc(f.specialUse)}</small>` : ''}</td><td>${f.messages ?? ''}</td><td><select>${opts.join('')}</select></td></tr>`;
+    return `<tr class="${isNew ? 'new' : ''}"><td><input type="checkbox" ${virt ? '' : 'checked'}></td><td data-from="${esc(f.path)}">${esc(f.path)}${f.specialUse ? ` <small>${esc(f.specialUse)}</small>` : ''}${virt ? `<br><small class="virt">${t('gmail_virtual')}</small>` : ''}</td><td>${f.messages ?? ''}</td><td><select>${opts.join('')}</select></td></tr>`;
   }).join('');
   tb.querySelectorAll('select').forEach((sel) => sel.onchange = () => {
     if (sel.value === '__custom') {
@@ -479,11 +521,15 @@ applyStatic();
 // ---------- Start ----------
 panels.forEach(buildPanel);
 setActive(0);
-refreshAccounts().then(() => {
-  panels.forEach(render);
+(async () => {
+  try { canRemember = (await api('/api/config')).remember; } catch {}
+  $('#remember-row').hidden = !canRemember;
+  if (canRemember) await restoreSaved();
+  await refreshAccounts();
+  panels.forEach((p) => (p.accountId ? loadFolders(p) : render(p)));
   renderSteps();
   let seen = false;
   try { seen = localStorage.getItem('ic_guide_seen') === '1'; } catch {}
   if (!seen) openGuide();
   else if (!accounts.length) openAccounts(0);
-});
+})();
