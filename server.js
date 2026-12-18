@@ -1,6 +1,9 @@
-// IMAP Commander – Backend
-// Spricht IMAP (imapflow) und stellt eine schlanke REST/SSE-API für die Browser-Oberfläche bereit.
-// Zugangsdaten liegen nur im Arbeitsspeicher und gehen beim Neustart verloren.
+// IMAP Commander – Backend als zustandsloser IMAP-Vermittler
+//
+// Der Browser hält alles: Postfächer, Sync-Schleife, Fortschritt, Ergebnisse.
+// Jeder Aufruf bringt die Zugangsdaten als verschlüsselten Token mit (AES-256-GCM, Schlüssel nur hier).
+// Der Server führt den Auftrag aus und behält nichts – außer kurz offenen IMAP-Verbindungen als Cache,
+// die nach 60 s ohne Nutzung geschlossen werden. Mehrere Browser und mehrere Container sind damit unabhängig.
 
 const express = require('express');
 const crypto = require('crypto');
@@ -22,7 +25,7 @@ const AUTH_USER = process.env.BASIC_AUTH_USER || '';
 const AUTH_PASS = process.env.BASIC_AUTH_PASS || '';
 
 const app = express();
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '2mb' }));
 
 // ---------- optionale Basic Auth für die App selbst ----------
 if (AUTH_USER && AUTH_PASS) {
@@ -39,9 +42,31 @@ if (AUTH_USER && AUTH_PASS) {
 
 app.use(express.static(path.join(__dirname, 'public')));
 
-// ---------- Konten ----------
-const accounts = new Map(); // id -> { id, label, cfg, client, queue }
+// ---------- Token (verschlüsselte Zugangsdaten) ----------
+// Mit APP_SECRET bleiben Tokens über Neustarts gültig („auf diesem Gerät merken“).
+// Ohne APP_SECRET gilt ein Zufallsschlüssel bis zum nächsten Neustart; danach muss man sich neu verbinden.
+const APP_SECRET = process.env.APP_SECRET || '';
+const KEY = crypto.createHash('sha256').update(APP_SECRET || crypto.randomBytes(32)).digest();
+const CFG_FIELDS = ['host', 'port', 'secure', 'user', 'pass', 'rejectUnauthorized'];
 
+function seal(cfg) {
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv('aes-256-gcm', KEY, iv);
+  const data = Buffer.concat([c.update(JSON.stringify(cfg), 'utf8'), c.final()]);
+  return Buffer.concat([iv, c.getAuthTag(), data]).toString('base64url');
+}
+function cfgOf(token) {
+  try {
+    const b = Buffer.from(String(token || ''), 'base64url');
+    const d = crypto.createDecipheriv('aes-256-gcm', KEY, b.subarray(0, 12));
+    d.setAuthTag(b.subarray(12, 28));
+    return JSON.parse(Buffer.concat([d.update(b.subarray(28)), d.final()]).toString('utf8'));
+  } catch {
+    throw Object.assign(new Error('invalid_token'), { status: 400, i18n: 'invalid_token', code: 'invalid' });
+  }
+}
+
+// ---------- IMAP-Verbindungen (kurzlebiger Cache, keine Nutzerdaten) ----------
 function makeClient(cfg) {
   return new ImapFlow({
     host: cfg.host,
@@ -59,108 +84,72 @@ function makeClient(cfg) {
   });
 }
 
-// Eine Verbindung pro Konto für die Ansicht. Befehle laufen nacheinander (Queue),
+const IDLE_MS = 60000;
+const pool = new Map(); // Hash der Zugangsdaten -> { client, queue, timer }
+const poolKey = (cfg) => crypto.createHash('sha256').update(JSON.stringify(CFG_FIELDS.map((k) => cfg[k]))).digest('hex');
+
+// Führt fn mit einer Verbindung für diese Zugangsdaten aus. Aufrufe pro Postfach laufen nacheinander,
 // weil IMAP pro Verbindung nur einen ausgewählten Ordner kennt.
-async function withClient(acc, fn) {
+function withImap(cfg, fn) {
+  const k = poolKey(cfg);
+  let e = pool.get(k);
+  if (!e) { e = { client: null, queue: Promise.resolve(), timer: null }; pool.set(k, e); }
   const run = async () => {
-    if (!acc.client || !acc.client.usable) {
-      acc.client = makeClient(acc.cfg);
-      acc.client.on('error', () => {});
-      await acc.client.connect();
+    clearTimeout(e.timer);
+    try {
+      if (!e.client || !e.client.usable) {
+        try { e.client?.close(); } catch {}
+        e.client = makeClient(cfg);
+        e.client.on('error', () => {});
+        await e.client.connect();
+      }
+      return await fn(e.client);
+    } finally {
+      e.timer = setTimeout(() => {
+        if (pool.get(k) === e) pool.delete(k);
+        e.client?.logout().catch(() => {});
+      }, IDLE_MS);
     }
-    return fn(acc.client);
   };
-  const p = acc.queue.then(run, run);
-  acc.queue = p.catch(() => {});
+  const p = e.queue.then(run, run);
+  e.queue = p.catch(() => {});
   return p;
 }
 
-function getAcc(id) {
-  const a = accounts.get(id);
-  if (!a) { const e = new Error('account_not_found'); e.status = 404; e.i18n = 'account_not_found'; throw e; }
-  return a;
-}
-
-// Fehlertext mit echter Ursache (AggregateError hat keine eigene Message, nur Unterfehler)
+// ---------- Fehler einheitlich melden ----------
 function errText(e) {
   if (e?.errors?.length) return e.errors.map((x) => `${x.code || ''} ${x.address || ''}:${x.port || ''} ${x.message || ''}`.trim()).join('; ');
   return e?.responseText || e?.message || e?.code || String(e);
 }
-
+// code: invalid = Token ungültig, auth = Anmeldung abgelehnt, imap = Server lehnt Befehl ab, conn = Verbindungsproblem
+function errCode(e) {
+  if (e.code === 'invalid') return 'invalid';
+  if (e.authenticationFailed) return 'auth';
+  if (e.responseStatus === 'NO' || e.responseStatus === 'BAD' || e.i18n) return 'imap';
+  return 'conn';
+}
 const wrap = (fn) => (req, res) => fn(req, res).catch((e) => {
-  console.error(req.method, req.path, 'folder=' + JSON.stringify(req.query.folder), errText(e));
-  res.status(e.status || 500).json({ error: e.i18n ? tr(langOf(req), e.i18n) : errText(e), invalid: !!e.invalid });
+  const code = errCode(e);
+  console.error(req.method, req.path, code, errText(e));
+  const status = e.status || { invalid: 400, auth: 422, imap: 400, conn: 502 }[code];
+  res.status(status).json({ error: e.i18n ? tr(langOf(req), e.i18n) : errText(e), code });
 });
 
-app.get('/api/accounts', (req, res) => {
-  res.json([...accounts.values()].map((a) => ({
-    id: a.id, label: a.label, host: a.cfg.host, user: a.cfg.user, port: String(a.cfg.port || ''),
-  })));
-});
+// ---------- Konfiguration & Verbinden ----------
+app.get('/api/config', (req, res) => res.json({ remember: !!APP_SECRET }));
 
-// ---------- Zugangsdaten im Browser merken ----------
-// Der Browser bekommt nur einen verschlüsselten Block (AES-256-GCM). Den Schlüssel kennt nur der Server
-// (APP_SECRET). Der Browser-Speicher allein ist damit wertlos; der Server speichert nichts auf Platte.
-const APP_SECRET = process.env.APP_SECRET || '';
-const KEY = APP_SECRET ? crypto.createHash('sha256').update(APP_SECRET).digest() : null;
-const CFG_FIELDS = ['host', 'port', 'secure', 'user', 'pass', 'rejectUnauthorized', 'label'];
-
-function seal(cfg) {
-  const iv = crypto.randomBytes(12);
-  const c = crypto.createCipheriv('aes-256-gcm', KEY, iv);
-  const data = Buffer.concat([c.update(JSON.stringify(cfg), 'utf8'), c.final()]);
-  return Buffer.concat([iv, c.getAuthTag(), data]).toString('base64url');
-}
-function unseal(token) {
-  const b = Buffer.from(String(token), 'base64url');
-  const d = crypto.createDecipheriv('aes-256-gcm', KEY, b.subarray(0, 12));
-  d.setAuthTag(b.subarray(12, 28));
-  return JSON.parse(Buffer.concat([d.update(b.subarray(28)), d.final()]).toString('utf8'));
-}
-
-app.get('/api/config', (req, res) => res.json({ remember: !!KEY }));
-
-// Legt ein Konto an (Verbindung wird getestet). Gibt es dasselbe Postfach schon, wird es wiederverwendet.
-async function createAccount(input) {
-  const cfg = Object.fromEntries(CFG_FIELDS.filter((k) => input[k] !== undefined).map((k) => [k, input[k]]));
+// Testet die Zugangsdaten und gibt einen Token zurück. Der Server merkt sich nichts.
+app.post('/api/connect', wrap(async (req, res) => {
+  const b = req.body || {};
+  const cfg = Object.fromEntries(CFG_FIELDS.filter((k) => b[k] !== undefined).map((k) => [k, b[k]]));
   if (!cfg.host || !cfg.user || !cfg.pass) throw Object.assign(new Error('required'), { status: 400, i18n: 'required' });
-  const same = [...accounts.values()].find((a) => a.cfg.host === cfg.host && a.cfg.user === cfg.user && String(a.cfg.port) === String(cfg.port));
-  if (same) return same;
-  const c = makeClient(cfg);
-  c.on('error', () => {});
-  await c.connect();
-  const id = crypto.randomUUID();
-  const acc = { id, label: cfg.label || `${cfg.user}@${cfg.host}`, cfg, client: c, queue: Promise.resolve() };
-  accounts.set(id, acc);
-  return acc;
-}
-
-app.post('/api/accounts', wrap(async (req, res) => {
-  const body = req.body || {};
-  const acc = await createAccount(body);
-  const out = { id: acc.id, label: acc.label };
-  if (body.remember && KEY) out.token = seal(acc.cfg);
-  res.json(out);
+  await withImap(cfg, async () => {});
+  res.json({ token: seal(cfg) });
 }));
 
-app.post('/api/accounts/restore', wrap(async (req, res) => {
-  if (!KEY) throw Object.assign(new Error('remember_off'), { status: 501, i18n: 'remember_off' });
-  let cfg;
-  try { cfg = unseal(req.body?.token); } catch { throw Object.assign(new Error('restore_failed'), { status: 400, i18n: 'restore_failed', invalid: true }); }
-  const acc = await createAccount(cfg);
-  res.json({ id: acc.id, label: acc.label, host: acc.cfg.host, user: acc.cfg.user });
-}));
-
-app.delete('/api/accounts/:id', wrap(async (req, res) => {
-  const a = getAcc(req.params.id);
-  accounts.delete(a.id);
-  try { await a.client?.logout(); } catch {}
-  res.json({ ok: true });
-}));
-
-// ---------- Ordner ----------
-async function listFolders(client) {
-  const list = await client.list({ statusQuery: { messages: true } });
+// ---------- Ordner & Nachrichten ----------
+async function listFolders(c) {
+  const list = await c.list({ statusQuery: { messages: true } });
   return list.map((f) => ({
     path: f.path,
     name: f.name,
@@ -173,17 +162,14 @@ async function listFolders(client) {
   })).sort((a, b) => a.path.localeCompare(b.path));
 }
 
-app.get('/api/accounts/:id/folders', wrap(async (req, res) => {
-  const a = getAcc(req.params.id);
-  res.json(await withClient(a, listFolders));
+app.post('/api/folders', wrap(async (req, res) => {
+  res.json(await withImap(cfgOf(req.body.token), listFolders));
 }));
 
-// ---------- Nachrichtenliste ----------
-app.get('/api/accounts/:id/messages', wrap(async (req, res) => {
-  const a = getAcc(req.params.id);
-  const folder = req.query.folder;
-  const limit = Math.min(Number(req.query.limit) || 500, 5000);
-  const out = await withClient(a, async (c) => {
+app.post('/api/messages', wrap(async (req, res) => {
+  const { token, folder } = req.body;
+  const limit = Math.min(Number(req.body.limit) || 500, 5000);
+  res.json(await withImap(cfgOf(token), async (c) => {
     const lock = await c.getMailboxLock(folder, { readOnly: true });
     try {
       const total = c.mailbox.exists;
@@ -204,12 +190,11 @@ app.get('/api/accounts/:id/messages', wrap(async (req, res) => {
       msgs.sort((x, y) => new Date(y.date) - new Date(x.date));
       return { total, messages: msgs };
     } finally { lock.release(); }
-  });
-  res.json(out);
+  }));
 }));
 
-async function fetchSource(a, folder, uid) {
-  return withClient(a, async (c) => {
+async function fetchSource(cfg, folder, uid) {
+  return withImap(cfg, async (c) => {
     const lock = await c.getMailboxLock(folder, { readOnly: true });
     try {
       const m = await c.fetchOne(String(uid), { source: true }, { uid: true });
@@ -222,18 +207,16 @@ async function fetchSource(a, folder, uid) {
 const safeName = (s) => (s || 'mail').replace(/[^\p{L}\p{N} ._-]+/gu, '_').slice(0, 80).trim() || 'mail';
 
 // ---------- Vorschau ----------
-app.get('/api/accounts/:id/message/:uid', wrap(async (req, res) => {
-  const a = getAcc(req.params.id);
-  const src = await fetchSource(a, req.query.folder, req.params.uid);
-  const p = await simpleParser(src);
+app.post('/api/message', wrap(async (req, res) => {
+  const { token, folder, uid } = req.body;
+  const p = await simpleParser(await fetchSource(cfgOf(token), folder, uid));
   let html = p.html || null;
   // cid:-Bilder inline als data:-URL einsetzen
   if (html) {
     for (const att of p.attachments || []) {
       if (att.contentId) {
         const cid = att.contentId.replace(/[<>]/g, '');
-        const data = `data:${att.contentType};base64,${att.content.toString('base64')}`;
-        html = html.split(`cid:${cid}`).join(data);
+        html = html.split(`cid:${cid}`).join(`data:${att.contentType};base64,${att.content.toString('base64')}`);
       }
     }
   }
@@ -253,85 +236,27 @@ app.get('/api/accounts/:id/message/:uid', wrap(async (req, res) => {
   });
 }));
 
-// ---------- Download .eml ----------
-app.get('/api/accounts/:id/raw/:uid', wrap(async (req, res) => {
-  const a = getAcc(req.params.id);
-  const src = await fetchSource(a, req.query.folder, req.params.uid);
+// ---------- Downloads (POST, damit der Token nicht in URLs und Logs landet) ----------
+app.post('/api/raw', wrap(async (req, res) => {
+  const { token, folder, uid } = req.body;
+  const src = await fetchSource(cfgOf(token), folder, uid);
   const p = await simpleParser(src, { skipHtmlToText: true, skipTextToHtml: true });
-  const name = `${safeName(p.subject)}.eml`;
   res.set('Content-Type', 'message/rfc822');
-  res.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(name)}`);
+  res.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(safeName(p.subject) + '.eml')}`);
   res.send(src);
 }));
 
-// ---------- Download Anhang ----------
-app.get('/api/accounts/:id/attachment/:uid/:idx', wrap(async (req, res) => {
-  const a = getAcc(req.params.id);
-  const src = await fetchSource(a, req.query.folder, req.params.uid);
-  const p = await simpleParser(src);
-  const att = p.attachments?.[Number(req.params.idx)];
+app.post('/api/attachment', wrap(async (req, res) => {
+  const { token, folder, uid, idx } = req.body;
+  const p = await simpleParser(await fetchSource(cfgOf(token), folder, uid));
+  const att = p.attachments?.[Number(idx)];
   if (!att) throw Object.assign(new Error('att_not_found'), { status: 404, i18n: 'att_not_found' });
-  const name = att.filename || `anhang-${req.params.idx}`;
   res.set('Content-Type', att.contentType || 'application/octet-stream');
-  res.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(name)}`);
+  res.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(att.filename || `anhang-${idx}`)}`);
   res.send(att.content);
 }));
 
-// ---------- Jobs (Copy & Sync) mit Fortschritt per SSE ----------
-const jobs = new Map(); // id -> { id, status, log[], progress, listeners:Set, cancel }
-
-function newJob(kind) {
-  const job = { id: crypto.randomUUID(), kind, status: 'running', log: [], progress: { total: 0, copied: 0, skipped: 0, errors: 0, bytesTotal: 0, bytesDone: 0 }, listeners: new Set(), cancel: false };
-  jobs.set(job.id, job);
-  return job;
-}
-function emit(job, type, data) {
-  const ev = { type, data, t: Date.now() };
-  if (type === 'log' || type === 'summary') { job.log.push(ev); if (job.log.length > 2000) job.log.shift(); }
-  for (const l of job.listeners) l(ev);
-}
-const log = (job, msg) => emit(job, 'log', msg);
-// Übersetzte Log-Zeile in der Sprache des Nutzers
-const L = (job, key, vars) => log(job, tr(job.lang, key, vars));
-const progress = (job) => emit(job, 'progress', job.progress);
-
-app.get('/api/jobs/:id/events', (req, res) => {
-  const job = jobs.get(req.params.id);
-  if (!job) return res.status(404).end();
-  res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
-  res.flushHeaders();
-  const send = (ev) => { res.write(`data: ${JSON.stringify(ev)}\n\n`); if (ev.type === 'end') res.end(); };
-  for (const ev of job.log) res.write(`data: ${JSON.stringify(ev)}\n\n`);
-  res.write(`data: ${JSON.stringify({ type: 'progress', data: job.progress })}\n\n`);
-  if (job.status !== 'running') return send({ type: 'end', data: job.status });
-  job.listeners.add(send);
-  req.on('close', () => job.listeners.delete(send));
-});
-
-app.post('/api/jobs/:id/cancel', (req, res) => {
-  const job = jobs.get(req.params.id);
-  if (job) job.cancel = true;
-  res.json({ ok: true });
-});
-
-// ---------- Sync-Kern nach dem rsync-Prinzip ----------
-// Kein gespeicherter Zustand: Jeder Durchgang vergleicht Quelle und Ziel neu und kopiert nur, was fehlt.
-// Abbruch, Verbindungsverlust oder Neustart sind deshalb unkritisch: Der nächste Durchgang macht weiter.
-const MAX_ROUNDS = 3;       // Kopier-Durchgänge pro Ordner (danach folgt immer ein abschließender Vergleich)
-const MAX_CONN_FAILS = 4;   // Verbindungsabbrüche pro Ordner, bevor er als fehlgeschlagen gilt
-const MAX_ERR_LINES = 30;   // Einzelfehler im Log, danach nur noch gezählt
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const size = (b) => (b < 1048576 ? `${Math.ceil(b / 1024)} KB` : b < 1073741824 ? `${(b / 1048576).toFixed(1)} MB` : `${(b / 1073741824).toFixed(2)} GB`);
-
-// Gmail-Tageslimits per IMAP: 2500 MB Download, 500 MB Upload (mit Sicherheitsabstand).
-// Gezählt wird nur in diesem Prozess – eine Schätzung, kein exakter Wert von Google.
-const GMAIL_LIMIT = { down: 2400 * 1048576, up: 480 * 1048576 };
-const isGmail = (cfg) => /(^|\.)(gmail|googlemail)\.com$/i.test(cfg.host || '');
-const usage = new Map();
-const useKey = (dir, cfg) => `${dir}|${cfg.host}|${cfg.user}|${new Date().toISOString().slice(0, 10)}`;
-const used = (dir, cfg) => usage.get(useKey(dir, cfg)) || 0;
-const addUse = (dir, cfg, n) => usage.set(useKey(dir, cfg), used(dir, cfg) + n);
-class QuotaStop extends Error { constructor(dir) { super('quota ' + dir); this.dir = dir; } }
+// ---------- Sync-Bausteine (die Schleife selbst läuft im Browser) ----------
 
 // Schlüssel zur Dublettenerkennung: Message-ID, sonst Hash aus Datum+Betreff+Größe (wie imapsync).
 function keyFor(msgIdHeader, envelope, size) {
@@ -344,7 +269,6 @@ function keyFor(msgIdHeader, envelope, size) {
 // Index eines Ordners: Schlüssel -> [UIDs] (mehrere bei gleicher Message-ID) und Größe je UID
 async function folderIndex(c, folder) {
   const keys = new Map(), sizes = new Map();
-  if (folder == null) return { keys, sizes };
   const lock = await c.getMailboxLock(folder, { readOnly: true });
   try {
     if (!c.mailbox.exists) return { keys, sizes };
@@ -358,199 +282,76 @@ async function folderIndex(c, folder) {
   return { keys, sizes };
 }
 
-// Was fehlt im Ziel? Gezählt pro Schlüssel: 2× in der Quelle, 1× im Ziel → 1 kopieren.
-function diff(sIdx, dIdx, onlyUids) {
+async function isSelectable(c, folder) {
+  const f = (await c.list()).find((x) => x.path === folder);
+  return !!f && !f.flags?.has('\\Noselect') && !f.flags?.has('\\NonExistent');
+}
+
+// Vergleich Quelle ↔ Ziel: was fehlt im Ziel? Gezählt pro Schlüssel (2× Quelle, 1× Ziel → 1 kopieren).
+app.post('/api/diff', wrap(async (req, res) => {
+  const { src, dst, from, to } = req.body;
+  const onlyUids = Array.isArray(req.body.onlyUids) ? new Set(req.body.onlyUids.map(Number)) : null;
+  const sCfg = cfgOf(src), dCfg = cfgOf(dst);
+  const sIdx = await withImap(sCfg, (c) => folderIndex(c, from));
+  const { dstSelectable, dIdx } = await withImap(dCfg, async (c) => {
+    const sel = await isSelectable(c, to);
+    return { dstSelectable: sel, dIdx: sel ? await folderIndex(c, to) : { keys: new Map(), sizes: new Map() } };
+  });
   const missing = []; let bytes = 0, present = 0;
   for (const [k, uids] of sIdx.keys) {
     const have = dIdx.keys.get(k)?.length || 0;
     uids.forEach((uid, i) => {
       if (onlyUids && !onlyUids.has(uid)) return;
       if (i < have) { present++; return; }
-      missing.push(uid); bytes += sIdx.sizes.get(uid) || 0;
+      const size = sIdx.sizes.get(uid) || 0;
+      missing.push([uid, size]); bytes += size;
     });
   }
-  return { missing, bytes, present };
-}
+  res.json({ missing, bytes, present, srcCount: sIdx.sizes.size, dstCount: dIdx.sizes.size, dstSelectable });
+}));
 
-async function isSelectable(c, folder) {
-  const f = (await c.list()).find((x) => x.path === folder);
-  return !!f && !f.flags?.has('\\Noselect') && !f.flags?.has('\\NonExistent');
-}
+// Legt einen Zielordner an, falls er fehlt oder nur als Strukturordner (\Noselect) existiert.
+app.post('/api/ensure-folder', wrap(async (req, res) => {
+  const { token, folder } = req.body;
+  const created = await withImap(cfgOf(token), async (c) => {
+    if (await isSelectable(c, folder)) return false;
+    await c.mailboxCreate(folder);
+    try { await c.mailboxSubscribe(folder); } catch {}
+    return true;
+  });
+  res.json({ created });
+}));
 
-async function ensureFolder(c, folder, job) {
-  if (await isSelectable(c, folder)) return;
-  // Fehlt ganz oder existiert nur als Strukturordner (\Noselect)? Dann anlegen.
-  L(job, 'create_folder', { folder });
-  await c.mailboxCreate(folder);
-  try { await c.mailboxSubscribe(folder); } catch {}
-}
-
-// Eigene Verbindungen pro Job, werden bei Bedarf neu aufgebaut
-function connections(src, dst) {
-  const st = { s: null, d: null };
-  const cfg = { s: src.cfg, d: dst.cfg };
-  return {
-    async get(w) {
-      if (!st[w] || !st[w].usable) {
-        try { st[w]?.close(); } catch {}
-        st[w] = null;
-        const c = makeClient(cfg[w]); c.on('error', () => {});
-        await c.connect();
-        st[w] = c;
-      }
-      return st[w];
-    },
-    broken: () => ['s', 'd'].some((w) => st[w] && !st[w].usable),
-    drop() { for (const w of ['s', 'd']) { try { st[w]?.close(); } catch {} st[w] = null; } },
-    async close() { for (const w of ['s', 'd']) { try { await st[w]?.logout(); } catch {} } },
-  };
-}
-
-// Kopiert die angegebenen UIDs. Bei Verbindungsverlust wird der Fehler nach oben gereicht.
-async function copyUids(job, cn, src, dst, from, to, uids, res) {
-  const sc = await cn.get('s'), dc = await cn.get('d');
-  const gS = isGmail(src.cfg), gD = isGmail(dst.cfg);
-  const lock = await sc.getMailboxLock(from, { readOnly: true });
-  try {
-    for (const uid of uids) {
-      if (job.cancel) return;
-      if (gS && used('down', src.cfg) >= GMAIL_LIMIT.down) throw new QuotaStop('down');
-      if (gD && used('up', dst.cfg) >= GMAIL_LIMIT.up) throw new QuotaStop('up');
-      try {
-        const m = await sc.fetchOne(String(uid), { source: true, flags: true, internalDate: true }, { uid: true });
-        if (!m) continue; // in der Quelle inzwischen gelöscht
-        const flags = [...(m.flags || [])].filter((f) => f !== '\\Recent');
-        await dc.append(to, m.source, flags, m.internalDate);
-        addUse('down', src.cfg, m.source.length); addUse('up', dst.cfg, m.source.length);
-        job.progress.copied++; job.progress.bytesDone += m.source.length; res.copied++;
-      } catch (e) {
-        if (!sc.usable || !dc.usable) throw e; // Verbindung weg → äußere Schleife verbindet neu
-        job.progress.errors++;
-        if (job.errLines < MAX_ERR_LINES) L(job, 'uid_err', { uid, from, e: errText(e) });
-        else if (job.errLines === MAX_ERR_LINES) L(job, 'err_quiet');
-        job.errLines++;
-      }
-      if (job.progress.copied % 10 === 0) progress(job);
-    }
-  } finally { try { lock.release(); } catch {} }
-  progress(job);
-}
-
-// Ein Ordner: vergleichen → kopieren → vergleichen, bis nichts mehr fehlt oder kein Fortschritt mehr
-async function syncFolder(job, cn, src, dst, { from, to }, opts) {
-  const res = { from, to, status: 'ok', missing: 0, copied: 0, bytes: 0 };
-  let lastMissing = Infinity, connFails = 0, first = true, copyRounds = 0;
-  L(job, 'analyse', { from, to });
-  while (!job.cancel) {
+// Kopiert ein Paket UIDs direkt Server → Server (der Mail-Inhalt geht nicht durch den Browser).
+// Bricht eine Verbindung ab, kommt das Teilergebnis mit connLost zurück; der Browser wiederholt.
+const MAX_BATCH = 100;
+app.post('/api/copy-batch', wrap(async (req, res) => {
+  const { src, dst, from, to } = req.body;
+  const sCfg = cfgOf(src), dCfg = cfgOf(dst);
+  if (poolKey(sCfg) === poolKey(dCfg)) throw Object.assign(new Error('same_account'), { status: 400, i18n: 'same_account' });
+  const uids = (req.body.uids || []).slice(0, MAX_BATCH).map(Number);
+  const out = { copied: [], failed: [], bytes: 0, connLost: false, connError: '' };
+  await withImap(sCfg, (sc) => withImap(dCfg, async (dc) => {
+    const lock = await sc.getMailboxLock(from, { readOnly: true });
     try {
-      const sc = await cn.get('s'), dc = await cn.get('d');
-      const sIdx = await folderIndex(sc, from);
-      const dSel = await isSelectable(dc, to);
-      if (!dSel && !opts.createFolders) { L(job, 'missing_skip', { to }); res.status = 'skipped'; return res; }
-      const dIdx = await folderIndex(dc, dSel ? to : null);
-      const { missing, bytes, present } = diff(sIdx, dIdx, opts.onlyUids);
-      res.missing = missing.length;
-      if (first) {
-        first = false; res.bytes = bytes;
-        job.progress.total += missing.length; job.progress.skipped += present; job.progress.bytesTotal += bytes;
-        L(job, 'counts', { s: sIdx.sizes.size, d: dIdx.sizes.size, m: missing.length, size: size(bytes) });
-        progress(job);
+      for (const uid of uids) {
+        try {
+          const m = await sc.fetchOne(String(uid), { source: true, flags: true, internalDate: true }, { uid: true });
+          if (!m) continue; // in der Quelle inzwischen gelöscht
+          const flags = [...(m.flags || [])].filter((f) => f !== '\\Recent');
+          await dc.append(to, m.source, flags, m.internalDate);
+          out.copied.push(uid); out.bytes += m.source.length;
+        } catch (e) {
+          if (!sc.usable || !dc.usable) { out.connLost = true; out.connError = errText(e); break; }
+          out.failed.push({ uid, e: errText(e) });
+        }
       }
-      if (opts.dryRun) { res.status = 'dry'; return res; }
-      if (!dSel) await ensureFolder(dc, to, job); // auch leere Ordner anlegen
-      if (!missing.length) { res.status = 'ok'; return res; }
-      if (copyRounds >= MAX_ROUNDS || missing.length >= lastMissing) {
-        res.status = 'incomplete'; L(job, 'incomplete', { from, to, m: missing.length }); return res;
-      }
-      if (copyRounds > 0) L(job, 'retry_round', { from, m: missing.length });
-      lastMissing = missing.length; copyRounds++;
-      await copyUids(job, cn, src, dst, from, to, missing, res);
-    } catch (e) {
-      if (e instanceof QuotaStop) throw e;
-      if (e.authenticationFailed) throw e; // falsches Passwort: Wiederholen hilft nicht
-      if (!cn.broken() && e.responseStatus) {
-        // Server hat klar abgelehnt (z. B. Ordner unbekannt) – kein Verbindungsproblem
-        L(job, 'folder_err', { from, to, e: errText(e) }); res.status = 'failed'; return res;
-      }
-      connFails++;
-      if (connFails >= MAX_CONN_FAILS) { L(job, 'folder_err', { from, to, e: errText(e) }); res.status = 'failed'; res.connLost = true; return res; }
-      L(job, 'conn_lost', { from, e: errText(e), n: connFails, max: MAX_CONN_FAILS - 1 });
-      cn.drop();
-      await sleep(5000 * 2 ** (connFails - 1)); // 5 s, 10 s, 20 s
-    }
-  }
-  res.status = 'cancelled';
-  return res;
-}
-
-async function syncJob(job, src, dst, pairs, opts) {
-  const cn = connections(src, dst);
-  const summary = [];
-  let stop = null, failedInRow = 0;
-  job.errLines = 0;
-  try {
-    for (const pair of pairs) {
-      if (job.cancel || stop) { summary.push({ ...pair, status: job.cancel ? 'cancelled' : 'pending' }); continue; }
-      try {
-        const r = await syncFolder(job, cn, src, dst, pair, opts);
-        summary.push(r);
-        // Zwei Ordner hintereinander wegen Verbindungsproblemen gescheitert → Job anhalten statt weiter warten
-        failedInRow = r.connLost ? failedInRow + 1 : 0;
-        if (failedInRow >= 2) { stop = 'conn'; L(job, 'abort_conn'); }
-      } catch (e) {
-        if (!(e instanceof QuotaStop)) throw e;
-        stop = 'quota';
-        L(job, e.dir === 'down' ? 'quota_down' : 'quota_up');
-        summary.push({ ...pair, status: 'quota' });
-      }
-    }
-    if (opts.dryRun) {
-      const b = job.progress.bytesTotal;
-      L(job, 'dry_total', { m: job.progress.total, size: size(b) });
-      const days = Math.max(isGmail(src.cfg) ? Math.ceil(b / GMAIL_LIMIT.down) : 0, isGmail(dst.cfg) ? Math.ceil(b / GMAIL_LIMIT.up) : 0);
-      if (days > 1) L(job, 'gmail_days', { days });
-      L(job, 'dry_done');
-    }
-  } finally {
-    await cn.close();
-    job.summary = summary;
-    emit(job, 'summary', summary);
-  }
-}
-
-function startJob(kind, fn, lang) {
-  const job = newJob(kind);
-  job.lang = lang;
-  fn(job).then(() => {
-    job.status = job.cancel ? 'cancelled' : 'done';
-    const sm = job.summary || [];
-    if (sm.length && sm.every((x) => x.status === 'dry')) return; // Probelauf: „Dry-Run: nichts kopiert“ genügt
-    L(job, job.cancel ? 'job_cancelled' : 'job_done', { ...job.progress, ok: sm.filter((x) => x.status === 'ok').length, folders: sm.length });
-  }).catch((e) => {
-    job.status = 'failed';
-    L(job, 'job_failed', { e: errText(e) });
-  }).finally(() => { progress(job); emit(job, 'end', job.status); });
-  return job;
-}
-
-// Sync mit Ordner-Mapping
-app.post('/api/sync', wrap(async (req, res) => {
-  const { source, target, mapping, dryRun, createFolders } = req.body || {};
-  const src = getAcc(source), dst = getAcc(target);
-  const pairs = (mapping || []).filter((m) => m.from && m.to);
-  if (!pairs.length) throw Object.assign(new Error('no_mapping'), { status: 400, i18n: 'no_mapping' });
-  const job = startJob('sync', (j) => syncJob(j, src, dst, pairs, { dryRun: !!dryRun, createFolders: createFolders !== false }), langOf(req));
-  res.json({ jobId: job.id });
+    } finally { try { lock.release(); } catch {} }
+  }));
+  res.json(out);
 }));
 
-// Einzelne Mails kopieren (F5 im Commander)
-app.post('/api/copy', wrap(async (req, res) => {
-  const { source, target, fromFolder, toFolder, uids } = req.body || {};
-  const src = getAcc(source), dst = getAcc(target);
-  const job = startJob('copy', (j) => syncJob(j, src, dst, [{ from: fromFolder, to: toFolder }], {
-    dryRun: false, createFolders: true, onlyUids: new Set((uids || []).map(Number)),
-  }), langOf(req));
-  res.json({ jobId: job.id });
-}));
-
-app.listen(PORT, () => console.log(`IMAP Commander läuft auf http://localhost:${PORT}`));
+app.listen(PORT, () => {
+  console.log(`IMAP Commander läuft auf http://localhost:${PORT}`);
+  if (!APP_SECRET) console.log('Hinweis: APP_SECRET fehlt – Verbindungen gelten nur bis zum nächsten Neustart, „Merken“ ist ausgeblendet.');
+});

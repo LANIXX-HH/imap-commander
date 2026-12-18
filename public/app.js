@@ -6,11 +6,60 @@ const fmtBytes = (b) => (b < 1048576 ? `${Math.ceil(b / 1024)} KB` : b < 1073741
 const fmtSize = (n) => n == null ? '' : n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' K' : (n / 1048576).toFixed(1) + ' M';
 const fmtDate = (d) => d ? new Date(d).toLocaleString(t('locale'), { day: '2-digit', month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
 
-async function api(url, opts = {}) {
-  const r = await fetch(url, { headers: { 'Content-Type': 'application/json', 'X-Lang': LANG }, ...opts, body: opts.body ? JSON.stringify(opts.body) : undefined });
+// Ohne body: GET. Mit body: POST mit JSON. Fehler tragen code: invalid | auth | imap | conn.
+async function api(url, body) {
+  const opts = body === undefined
+    ? { headers: { 'X-Lang': LANG } }
+    : { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Lang': LANG }, body: JSON.stringify(body) };
+  let r;
+  try { r = await fetch(url, opts); } catch (e) { throw Object.assign(new Error(e.message), { code: 'conn' }); }
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw Object.assign(new Error(j.error || r.statusText), { invalid: !!j.invalid });
+  if (!r.ok) throw Object.assign(new Error(j.error || r.statusText), { code: j.code || 'conn', status: r.status });
   return j;
+}
+
+// Download per POST (der Token soll nicht in URLs stehen)
+async function downloadPost(url, body) {
+  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Lang': LANG }, body: JSON.stringify(body) });
+  if (!r.ok) { const j = await r.json().catch(() => ({})); return alert(j.error || r.statusText); }
+  const cd = r.headers.get('Content-Disposition') || '';
+  const name = decodeURIComponent((/filename\*=UTF-8''([^;]+)/.exec(cd) || [])[1] || 'download');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(await r.blob()); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+
+// ---------- Postfächer leben nur im Browser ----------
+// sessionStorage: dieser Tab (übersteht Neuladen). localStorage: nur Postfächer mit „merken“ (dieses Gerät).
+// Gespeichert wird nur der verschlüsselte Token; den Schlüssel kennt nur der Server.
+const store = {
+  get(area, k) { try { return JSON.parse(area.getItem(k) || '[]'); } catch { return []; } },
+  set(area, k, v) { try { area.setItem(k, JSON.stringify(v)); } catch {} },
+};
+const newId = () => (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2) + Date.now());
+const sameBox = (a, b) => a.host === b.host && a.user === b.user && String(a.port || '') === String(b.port || '');
+const accById = (id) => accounts.find((a) => a.id === id);
+const tok = (id) => accById(id)?.token;
+
+function loadAccounts() {
+  const list = store.get(sessionStorage, 'ic_accounts');
+  for (const e of store.get(localStorage, 'ic_saved')) {
+    if (!list.some((a) => sameBox(a, e))) list.push({ ...e, id: e.id || newId(), remember: true });
+  }
+  accounts = list;
+}
+function persistAccounts() {
+  store.set(sessionStorage, 'ic_accounts', accounts);
+  store.set(localStorage, 'ic_saved', accounts.filter((a) => a.remember));
+  store.set(sessionStorage, 'ic_panels', panels.map((p) => p.accountId));
+}
+// Token ungültig (z. B. Server-Schlüssel geändert): Postfach entfernen, Hinweis im Panel
+function dropInvalid(id) {
+  const a = accById(id);
+  accounts = accounts.filter((x) => x.id !== id);
+  panels.forEach((p) => { if (p.accountId === id) { p.accountId = ''; p.restoreError = t('acc_invalid', { label: a?.label || '' }); render(p); } });
+  persistAccounts(); fillAccountSelects(); renderSteps();
 }
 
 let accounts = [];
@@ -30,7 +79,7 @@ function buildPanel(p) {
     <div class="list" tabindex="0"></div>
     <div class="status"></div>`;
   p.sel = $('.acc', p.el); p.path = $('.pathbar', p.el); p.list = $('.list', p.el); p.status = $('.status', p.el);
-  p.sel.onchange = () => { p.accountId = p.sel.value; p.folder = ''; p.opened = false; loadFolders(p); renderSteps(); };
+  p.sel.onchange = () => { p.accountId = p.sel.value; p.folder = ''; p.opened = false; persistAccounts(); loadFolders(p); renderSteps(); };
   p.el.addEventListener('mousedown', () => setActive(p.i));
 }
 
@@ -52,8 +101,8 @@ async function loadFolders(p) {
   p.folders = []; p.entries = []; p.marked.clear();
   if (!p.accountId) { render(p); return; }
   p.status.textContent = t('loading_folders');
-  try { p.folders = await api(`/api/accounts/${p.accountId}/folders`); }
-  catch (e) { p.status.textContent = t('error') + ': ' + e.message; return; }
+  try { p.folders = await api('/api/folders', { token: tok(p.accountId) }); }
+  catch (e) { if (e.code === 'invalid') return dropInvalid(p.accountId); p.status.textContent = t('error') + ': ' + e.message; return; }
   // Beim ersten Öffnen direkt den Posteingang zeigen (einfacher für Einsteiger)
   if (p.folder === '' && !p.opened) { p.opened = true; const inbox = p.folders.find((f) => f.path.toUpperCase() === 'INBOX'); if (inbox) p.folder = inbox.path; }
   await openFolder(p, p.folder);
@@ -73,7 +122,7 @@ async function openFolder(p, path, focusName) {
   if (f && !f.noselect) {
     p.status.textContent = t('loading_msgs');
     try {
-      const r = await api(`/api/accounts/${p.accountId}/messages?folder=${encodeURIComponent(path)}`);
+      const r = await api('/api/messages', { token: tok(p.accountId), folder: path });
       p.total = r.total;
       for (const m of r.messages) p.entries.push({ type: 'msg', ...m });
     } catch (e) { p.status.textContent = t('error') + ': ' + e.message; }
@@ -157,24 +206,25 @@ function selectedUids(p) {
 async function renderMail(container, accId, folder, uid) {
   container.innerHTML = `<div class="mailhead">${t('loading')}</div>`;
   let m;
-  try { m = await api(`/api/accounts/${accId}/message/${uid}?folder=${encodeURIComponent(folder)}`); }
+  const token = tok(accId);
+  try { m = await api('/api/message', { token, folder, uid }); }
   catch (e) { container.innerHTML = `<div class="mailhead err">${esc(e.message)}</div>`; return; }
-  const base = `/api/accounts/${accId}`;
-  const q = `?folder=${encodeURIComponent(folder)}`;
   const atts = m.attachments.filter((a) => !a.inline);
   container.innerHTML = `
     <div class="mailhead">
       <div class="subj">${esc(m.subject)}</div>
       <div><b>${t('m_from')}:</b> ${esc(m.from)}</div><div><b>${t('m_to')}:</b> ${esc(m.to)}</div>
       ${m.cc ? `<div><b>${t('m_cc')}:</b> ${esc(m.cc)}</div>` : ''}
-      <div><b>${t('m_date')}:</b> ${fmtDate(m.date)} · <a href="${base}/raw/${uid}${q}">${t('m_eml')}</a></div>
+      <div><b>${t('m_date')}:</b> ${fmtDate(m.date)} · <a href="#" data-raw>${t('m_eml')}</a></div>
     </div>
-    ${atts.length ? `<div class="atts">📎 ${atts.map((a) => `<a href="${base}/attachment/${uid}/${a.index}${q}">${esc(a.filename)} (${fmtSize(a.size)})</a>`).join('')}</div>` : ''}
+    ${atts.length ? `<div class="atts">📎 ${atts.map((a) => `<a href="#" data-att="${a.index}">${esc(a.filename)} (${fmtSize(a.size)})</a>`).join('')}</div>` : ''}
     <div class="tabs">
       ${m.html ? '<button data-t="html">HTML</button>' : ''}<button data-t="text">${t('tab_text')}</button><button data-t="hdr">${t('tab_hdr')}</button>
       ${m.html ? `<button data-t="img" title="${t('tab_img_title')}">${t('tab_img')}</button>` : ''}
     </div>
     <div class="mailbody" style="flex:1;display:flex;flex-direction:column;min-height:0"></div>`;
+  $('[data-raw]', container).onclick = (ev) => { ev.preventDefault(); downloadPost('/api/raw', { token, folder, uid }); };
+  container.querySelectorAll('[data-att]').forEach((a) => a.onclick = (ev) => { ev.preventDefault(); downloadPost('/api/attachment', { token, folder, uid, idx: a.dataset.att }); });
   const body = $('.mailbody', container);
   let remote = false;
   const show = (tab) => {
@@ -224,11 +274,7 @@ function download() {
   const uids = selectedUids(p);
   if (!uids.length) return;
   if (uids.length > 20 && !confirm(t('confirm_download', { n: uids.length }))) return;
-  uids.forEach((uid, n) => setTimeout(() => {
-    const a = document.createElement('a');
-    a.href = `/api/accounts/${p.accountId}/raw/${uid}?folder=${encodeURIComponent(p.folder)}`;
-    a.download = ''; document.body.appendChild(a); a.click(); a.remove();
-  }, n * 300));
+  (async () => { for (const uid of uids) { await downloadPost('/api/raw', { token: tok(p.accountId), folder: p.folder, uid }); await sleep(300); } })();
 }
 
 // ---------- Kopieren (F5) ----------
@@ -240,48 +286,179 @@ async function copySelected() {
   const tf = folderInfo(t2, t2.folder);
   if (!t2.accountId || !tf || tf.noselect) return alert(t('alert_open_target'));
   if (!confirm(t('confirm_copy', { n: uids.length, to: t2.path.textContent }))) return;
-  const r = await api('/api/copy', { method: 'POST', body: { source: p.accountId, target: t2.accountId, fromFolder: p.folder, toFolder: t2.folder, uids } });
-  runJob(r.jobId, t('job_copy'), () => loadFolders(t2));
+  const src = accById(p.accountId), dst = accById(t2.accountId), from = p.folder, to = t2.folder;
+  runJob(t('job_copy'), (job) => runSync(job, src, dst, [{ from, to }], { createFolders: true, onlyUids: uids }), () => loadFolders(t2));
 }
 
-// ---------- Job-Fortschritt ----------
-function runJob(jobId, title, onEnd) {
+// ---------- Job-Fortschritt (läuft komplett im Browser) ----------
+let runningJob = null;
+function runJob(title, fn, onEnd) {
   const d = $('#dlg-job');
   $('#job-title').textContent = title;
   $('#job-log').textContent = ''; $('#job-stats').textContent = ''; $('#job-summary').hidden = true; $('#job-summary').innerHTML = '';
   $('#job-bar').value = 0; $('#job-bar').max = 1;
-  $('#job-cancel').disabled = false;
-  $('#job-cancel').onclick = () => fetch(`/api/jobs/${jobId}/cancel`, { method: 'POST' });
-  d.showModal();
-  const es = new EventSource(`/api/jobs/${jobId}/events`);
-  es.onmessage = (m) => {
-    const ev = JSON.parse(m.data);
-    if (ev.type === 'log') { const l = $('#job-log'); l.textContent += `[${new Date(ev.t).toLocaleTimeString(t('locale'))}] ${ev.data}\n`; l.scrollTop = l.scrollHeight; }
-    if (ev.type === 'progress') {
-      const s = ev.data;
+  $('#job-keep').hidden = false;
+  const job = {
+    cancel: false, errLines: 0, summary: [],
+    p: { total: 0, copied: 0, skipped: 0, errors: 0, bytesTotal: 0, bytesDone: 0 },
+    log(key, vars) {
+      const l = $('#job-log');
+      l.textContent += `[${new Date().toLocaleTimeString(t('locale'))}] ${t('j_' + key, vars)}\n`;
+      l.scrollTop = l.scrollHeight;
+    },
+    progress() {
+      const s = this.p;
       $('#job-bar').max = Math.max(1, s.total); $('#job-bar').value = s.copied;
       $('#job-stats').textContent = t('job_stats', { ...s, sizeDone: fmtBytes(s.bytesDone), sizeTotal: fmtBytes(s.bytesTotal) });
-    }
-    if (ev.type === 'summary') renderSummary(ev.data);
-    if (ev.type === 'end') { es.close(); $('#job-cancel').disabled = true; onEnd?.(); }
+    },
   };
+  $('#job-cancel').disabled = false;
+  $('#job-cancel').onclick = () => { job.cancel = true; $('#job-cancel').disabled = true; };
+  d.showModal();
+  runningJob = job;
+  let wake = null;
+  try { navigator.wakeLock?.request('screen').then((w) => { wake = w; }).catch(() => {}); } catch {}
+  (async () => {
+    try {
+      await fn(job);
+      const sm = job.summary;
+      if (!(sm.length && sm.every((x) => x.status === 'dry'))) {
+        job.log(job.cancel ? 'job_cancelled' : 'job_done', { ...job.p, ok: sm.filter((x) => x.status === 'ok').length, folders: sm.length });
+      }
+    } catch (e) {
+      job.log('job_failed', { e: e.message });
+    } finally {
+      runningJob = null;
+      try { wake?.release(); } catch {}
+      $('#job-cancel').disabled = true; $('#job-keep').hidden = true;
+      job.progress();
+      renderSummary(job.summary);
+      onEnd?.();
+    }
+  })();
+}
+// Warnung beim Schließen des Tabs, solange ein Sync läuft
+window.addEventListener('beforeunload', (e) => { if (runningJob) { e.preventDefault(); e.returnValue = ''; } });
+
+// ---------- Sync-Kern nach dem rsync-Prinzip (im Browser) ----------
+// Kein gespeicherter Zustand: Jeder Durchgang vergleicht Quelle und Ziel neu und kopiert nur, was fehlt.
+// Der Server führt nur einzelne Aufträge aus (vergleichen, Ordner anlegen, Paket kopieren).
+const MAX_ROUNDS = 3;      // Kopier-Durchgänge pro Ordner (danach folgt immer ein abschließender Vergleich)
+const MAX_CONN_FAILS = 4;  // Verbindungsabbrüche pro Ordner, bevor er als fehlgeschlagen gilt
+const MAX_ERR_LINES = 30;  // Einzelfehler im Log, danach nur noch gezählt
+const BATCH = 25;          // Mails pro Kopierauftrag an den Server
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const isConnErr = (e) => !e.code || e.code === 'conn';
+
+// Gmail-Tageslimits per IMAP: 2500 MB Download, 500 MB Upload (mit Sicherheitsabstand).
+// Gezählt wird in diesem Browser – eine Schätzung, kein exakter Wert von Google.
+const GMAIL_LIMIT = { down: 2400 * 1048576, up: 480 * 1048576 };
+const isGmail = (a) => /(^|\.)(gmail|googlemail)\.com$/i.test(a.host || '');
+const gKey = (dir, a) => `ic_gmail|${dir}|${a.host}|${a.user}|${new Date().toISOString().slice(0, 10)}`;
+const gUsed = (dir, a) => { try { return Number(localStorage.getItem(gKey(dir, a))) || 0; } catch { return 0; } };
+const gAdd = (dir, a, n) => { try { localStorage.setItem(gKey(dir, a), String(gUsed(dir, a) + n)); } catch {} };
+class QuotaStop extends Error { constructor(dir) { super('quota ' + dir); this.dir = dir; } }
+
+async function copyAll(job, src, dst, from, to, missing, res) {
+  const gS = isGmail(src), gD = isGmail(dst);
+  for (let i = 0; i < missing.length && !job.cancel; i += BATCH) {
+    const batch = missing.slice(i, i + BATCH);
+    const size = batch.reduce((s, [, b]) => s + b, 0);
+    if (gS && gUsed('down', src) + size > GMAIL_LIMIT.down) throw new QuotaStop('down');
+    if (gD && gUsed('up', dst) + size > GMAIL_LIMIT.up) throw new QuotaStop('up');
+    const r = await api('/api/copy-batch', { src: src.token, dst: dst.token, from, to, uids: batch.map(([uid]) => uid) });
+    if (gS) gAdd('down', src, r.bytes);
+    if (gD) gAdd('up', dst, r.bytes);
+    job.p.copied += r.copied.length; job.p.bytesDone += r.bytes; res.copied += r.copied.length;
+    for (const f of r.failed) {
+      job.p.errors++;
+      if (job.errLines < MAX_ERR_LINES) job.log('uid_err', { uid: f.uid, from, e: f.e });
+      else if (job.errLines === MAX_ERR_LINES) job.log('err_quiet');
+      job.errLines++;
+    }
+    job.progress();
+    if (r.connLost) throw Object.assign(new Error(r.connError || 'connection lost'), { code: 'conn' });
+  }
+}
+
+// Ein Ordner: vergleichen → kopieren → vergleichen, bis nichts mehr fehlt oder kein Fortschritt mehr
+async function syncFolder(job, src, dst, { from, to }, opts) {
+  const res = { from, to, status: 'ok', missing: 0, copied: 0, bytes: 0 };
+  let lastMissing = Infinity, connFails = 0, first = true, copyRounds = 0;
+  job.log('analyse', { from, to });
+  while (!job.cancel) {
+    try {
+      const d = await api('/api/diff', { src: src.token, dst: dst.token, from, to, onlyUids: opts.onlyUids });
+      if (!d.dstSelectable && !opts.createFolders) { job.log('missing_skip', { to }); res.status = 'skipped'; return res; }
+      res.missing = d.missing.length;
+      if (first) {
+        first = false; res.bytes = d.bytes;
+        job.p.total += d.missing.length; job.p.skipped += d.present; job.p.bytesTotal += d.bytes;
+        job.log('counts', { s: d.srcCount, d: d.dstCount, m: d.missing.length, size: fmtBytes(d.bytes) });
+        job.progress();
+      }
+      if (opts.dryRun) { res.status = 'dry'; return res; }
+      if (!d.dstSelectable) { // auch leere Ordner anlegen
+        const r = await api('/api/ensure-folder', { token: dst.token, folder: to });
+        if (r.created) job.log('create_folder', { folder: to });
+      }
+      if (!d.missing.length) { res.status = 'ok'; return res; }
+      if (copyRounds >= MAX_ROUNDS || d.missing.length >= lastMissing) {
+        res.status = 'incomplete'; job.log('incomplete', { from, to, m: d.missing.length }); return res;
+      }
+      if (copyRounds > 0) job.log('retry_round', { from, m: d.missing.length });
+      lastMissing = d.missing.length; copyRounds++;
+      await copyAll(job, src, dst, from, to, d.missing, res);
+    } catch (e) {
+      if (e instanceof QuotaStop || e.code === 'auth' || e.code === 'invalid') throw e;
+      if (!isConnErr(e)) { // Server hat klar abgelehnt (z. B. Ordner unbekannt) – Wiederholen hilft nicht
+        job.log('folder_err', { from, to, e: e.message }); res.status = 'failed'; return res;
+      }
+      connFails++;
+      if (connFails >= MAX_CONN_FAILS) { job.log('folder_err', { from, to, e: e.message }); res.status = 'failed'; res.connLost = true; return res; }
+      job.log('conn_lost', { from, e: e.message, n: connFails, max: MAX_CONN_FAILS - 1 });
+      await sleep(5000 * 2 ** (connFails - 1)); // 5 s, 10 s, 20 s
+    }
+  }
+  res.status = 'cancelled';
+  return res;
+}
+
+async function runSync(job, src, dst, pairs, opts) {
+  let stop = null, failedInRow = 0;
+  for (const pair of pairs) {
+    if (job.cancel || stop) { job.summary.push({ ...pair, status: job.cancel ? 'cancelled' : 'pending' }); continue; }
+    try {
+      const r = await syncFolder(job, src, dst, pair, opts);
+      job.summary.push(r);
+      // Zwei Ordner hintereinander wegen Verbindungsproblemen gescheitert → anhalten statt weiter warten
+      failedInRow = r.connLost ? failedInRow + 1 : 0;
+      if (failedInRow >= 2) { stop = 'conn'; job.log('abort_conn'); }
+    } catch (e) {
+      if (!(e instanceof QuotaStop)) throw e;
+      stop = 'quota';
+      job.log(e.dir === 'down' ? 'quota_down' : 'quota_up');
+      job.summary.push({ ...pair, status: 'quota' });
+    }
+  }
+  if (opts.dryRun) {
+    const b = job.p.bytesTotal;
+    job.log('dry_total', { m: job.p.total, size: fmtBytes(b) });
+    const days = Math.max(isGmail(src) ? Math.ceil(b / GMAIL_LIMIT.down) : 0, isGmail(dst) ? Math.ceil(b / GMAIL_LIMIT.up) : 0);
+    if (days > 1) job.log('gmail_days', { days });
+    job.log('dry_done');
+  }
 }
 
 // ---------- Konten ----------
 async function refreshAccounts() {
-  accounts = await api('/api/accounts');
   fillAccountSelects();
-  const offline = loadSaved().filter((e) => !accounts.some((a) => sameBox(a, e)));
-  const rows = accounts.map((a) => `<li><span>${esc(a.label)} <small>(${esc(a.user)} @ ${esc(a.host)})</small></span><button data-del="${a.id}">${t('acc_remove')}</button></li>`)
-    .concat(offline.map((e, i) => `<li><span>${esc(e.label)} <small>(${t('saved_offline')})</small></span><button data-forget="${i}">${t('acc_forget')}</button></li>`));
+  const rows = accounts.map((a) => `<li><span>${esc(a.label)} <small>(${esc(a.user)} @ ${esc(a.host)}${a.remember ? ' · ' + t('acc_saved') : ''})</small></span><button data-del="${a.id}">${t('acc_remove')}</button></li>`);
   $('#account-list').innerHTML = rows.length ? rows.join('') : `<li>${t('acc_none')}</li>`;
-  $('#account-list').querySelectorAll('[data-forget]').forEach((b) => b.onclick = () => { forgetEntry(offline[+b.dataset.forget]); refreshAccounts(); });
-  $('#account-list').querySelectorAll('[data-del]').forEach((b) => b.onclick = async () => {
-    const acc = accounts.find((x) => x.id === b.dataset.del);
-    if (acc) forgetEntry(acc);
-    await api('/api/accounts/' + b.dataset.del, { method: 'DELETE' });
+  $('#account-list').querySelectorAll('[data-del]').forEach((b) => b.onclick = () => {
+    accounts = accounts.filter((x) => x.id !== b.dataset.del);
     panels.forEach((p) => { if (p.accountId === b.dataset.del) { p.accountId = ''; loadFolders(p); } });
-    await refreshAccounts(); renderSteps();
+    persistAccounts(); refreshAccounts(); renderSteps();
   });
 }
 
@@ -296,12 +473,16 @@ $('#account-form').onsubmit = async (ev) => {
   if (!body.host) { $('#account-err').textContent = t('err_host'); $('#srv').open = true; return; }
   $('#account-err').textContent = ''; btn.disabled = true; btn.textContent = t('btn_connecting');
   try {
-    const r = await api('/api/accounts', { method: 'POST', body });
-    if (r.token) saveEntry({ token: r.token, host: body.host, user: body.user, port: String(body.port || ''), label: r.label, role });
+    const r = await api('/api/connect', body);
+    const acc = { id: newId(), token: r.token, label: body.label, host: body.host, user: body.user, port: String(body.port || ''), role, remember: canRemember && !!body.remember };
+    const old = accounts.find((a) => sameBox(a, acc));
+    if (old) acc.id = old.id; // gleiches Postfach: Eintrag ersetzen
+    accounts = [...accounts.filter((a) => !sameBox(a, acc)), acc];
     f.reset(); setProvider('');
-    await refreshAccounts();
     const tp = panels[role];
-    tp.restoreError = ''; tp.accountId = r.id; tp.sel.value = r.id; tp.folder = ''; tp.opened = false; loadFolders(tp);
+    tp.restoreError = ''; tp.accountId = acc.id; tp.folder = ''; tp.opened = false;
+    persistAccounts(); await refreshAccounts();
+    loadFolders(tp);
     renderSteps();
     $('#dlg-accounts').close();
   } catch (e) { $('#account-err').textContent = e.message; }
@@ -360,26 +541,7 @@ function renderSteps() {
 function openGuide() { $('#dlg-guide').showModal(); try { localStorage.setItem('ic_guide_seen', '1'); } catch {} }
 $('#guide-start').onclick = () => { $('#dlg-guide').close(); if (panels[0].accountId && panels[1].accountId) openSync(); else openAccounts(); };
 
-// ---------- Gemerkte Postfächer (verschlüsselt, Schlüssel nur auf dem Server) ----------
 let canRemember = false;
-const loadSaved = () => { try { return JSON.parse(localStorage.getItem('ic_saved') || '[]'); } catch { return []; } };
-const storeSaved = (list) => { try { localStorage.setItem('ic_saved', JSON.stringify(list)); } catch {} };
-const sameBox = (a, b) => a.host === b.host && a.user === b.user && String(a.port || '') === String(b.port || '');
-function saveEntry(e) { storeSaved([...loadSaved().filter((x) => !sameBox(x, e)), e]); }
-function forgetEntry(e) { storeSaved(loadSaved().filter((x) => !sameBox(x, e))); }
-
-async function restoreSaved() {
-  for (const e of loadSaved()) {
-    try {
-      const r = await api('/api/accounts/restore', { method: 'POST', body: { token: e.token } });
-      const p = panels[e.role ?? 0];
-      if (p && !p.accountId) { p.accountId = r.id; p.folder = ''; p.opened = false; }
-    } catch (err) {
-      if (err.invalid) forgetEntry(e); // Schlüssel geändert: Eintrag ist wertlos
-      else { const p = panels[e.role ?? 0]; if (p) p.restoreError = t('restore_err', { label: e.label, e: err.message }); }
-    }
-  }
-}
 
 // Gmail-Sammelordner (Alle Nachrichten, Markiert, Wichtig, Spam) enthalten Kopien → standardmäßig nicht syncen
 const isVirtual = (f) => ['\\All', '\\Flagged', '\\Important', '\\Junk'].includes(f.specialUse) || (f.flags || []).some((x) => x === '\\All' || x === '\\Important');
@@ -410,7 +572,7 @@ async function loadSyncFolders() {
   if (!s || !d) return alert(t('alert_choose_src_dst'));
   if (s === d) return alert(t('alert_same'));
   $('#map-table tbody').innerHTML = `<tr><td colspan="4">${t('loading')}</td></tr>`;
-  try { [syncSrc, syncDst] = await Promise.all([api(`/api/accounts/${s}/folders`), api(`/api/accounts/${d}/folders`)]); }
+  try { [syncSrc, syncDst] = await Promise.all([api('/api/folders', { token: tok(s) }), api('/api/folders', { token: tok(d) })]); }
   catch (e) { $('#map-table tbody').innerHTML = `<tr><td colspan="4" class="err">${esc(e.message)}</td></tr>`; return; }
   autoMap();
 }
@@ -463,11 +625,11 @@ $('#sync-start').onclick = async () => {
   if (!mapping.length) return alert(t('alert_no_folder'));
   const dry = $('#sync-dry').checked;
   if (!dry && !confirm(t('confirm_sync', { n: mapping.length }))) return;
-  try {
-    const r = await api('/api/sync', { method: 'POST', body: { source: $('#sync-src').value, target: $('#sync-dst').value, mapping, dryRun: dry, createFolders: $('#sync-create').checked } });
-    $('#dlg-sync').close();
-    runJob(r.jobId, t(dry ? 'job_dry' : 'job_sync'), () => { if (!dry) { migrated = true; renderSteps(); } panels.forEach((p) => p.accountId === $('#sync-dst').value && loadFolders(p)); });
-  } catch (e) { alert(e.message); }
+  const src = accById($('#sync-src').value), dst = accById($('#sync-dst').value);
+  const opts = { dryRun: dry, createFolders: $('#sync-create').checked };
+  $('#dlg-sync').close();
+  runJob(t(dry ? 'job_dry' : 'job_sync'), (job) => runSync(job, src, dst, mapping, opts),
+    () => { if (!dry) { migrated = true; renderSteps(); } panels.forEach((p) => p.accountId === dst.id && loadFolders(p)); });
 };
 
 // ---------- Tastatur & Buttons ----------
@@ -524,7 +686,13 @@ setActive(0);
 (async () => {
   try { canRemember = (await api('/api/config')).remember; } catch {}
   $('#remember-row').hidden = !canRemember;
-  if (canRemember) await restoreSaved();
+  loadAccounts();
+  // Panels wie zuletzt in diesem Tab, sonst nach Rolle (alt/neu) des Postfachs
+  const last = store.get(sessionStorage, 'ic_panels');
+  panels.forEach((p) => {
+    p.accountId = accById(last[p.i]) ? last[p.i] : (accounts.find((a) => (a.role ?? 0) === p.i && !panels.some((q) => q.accountId === a.id))?.id || '');
+  });
+  persistAccounts();
   await refreshAccounts();
   panels.forEach((p) => (p.accountId ? loadFolders(p) : render(p)));
   renderSteps();

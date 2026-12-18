@@ -215,3 +215,6 @@ label.remember small { color: var(--c-text-muted); }
 #job-summary td:last-child { text-align: right; white-space: nowrap; }
 #job-summary .st-ok td:last-child { color: var(--c-success); font-weight: 700; }
 #job-summary .st-incomplete td:last-child, #job-summary .st-failed td:last-child, #job-summary .st-quota td:last-child { color: var(--c-error); font-weight: 700; }
+
+/* Hinweis: Tab offen lassen */
+.job-keep { margin: 8px 20px 0; padding: 8px 12px; background: #fffce9; border-left: 4px solid #b8860b; border-radius: 0 8px 8px 0; font-size: 13px; }

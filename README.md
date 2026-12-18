@@ -2,10 +2,20 @@
 
 IMAP-Migration im Browser, ähnlich wie imapsync, mit einer Zwei-Panel-Ansicht wie im Total Commander.
 
-## Warum ein Backend?
+## Aufbau: alles im Browser, der Server vermittelt nur
 
 Browser können keine rohen TCP-Verbindungen öffnen und damit kein IMAP sprechen.
-Ein kleiner Node.js-Dienst (imapflow) übernimmt IMAP, die Oberfläche läuft im Browser.
+Ein kleiner Node.js-Dienst (imapflow) übernimmt deshalb IMAP – **ohne Zustand**:
+
+- Postfächer, Sync-Schleife, Fortschritt, Ergebnisse und der Gmail-Zähler liegen im Browser.
+- Jeder Aufruf bringt die Zugangsdaten als verschlüsselten Token mit (AES-256-GCM, Schlüssel nur auf dem Server).
+  Der Server führt den Auftrag aus (Ordner auflisten, vergleichen, Paket kopieren) und behält nichts.
+- Einzige Ausnahme: offene IMAP-Verbindungen werden 60 s wiederverwendet (Cache für Tempo), dann geschlossen.
+- Der Mail-Inhalt fließt beim Kopieren direkt Server → Server, nicht durch den Browser.
+- Folge: Mehrere Browser auf verschiedenen Geräten arbeiten völlig getrennt. Mehrere Container
+  nebeneinander gehen ohne Sticky Sessions.
+- **Der Tab muss offen bleiben, solange ein Sync läuft.** Wird er geschlossen, einfach später erneut starten –
+  der Sync macht dort weiter (rsync-Prinzip). Die App warnt beim Schließen und hält den Bildschirm wach.
 
 ## Funktionen
 
@@ -42,7 +52,7 @@ Es gibt keinen gespeicherten Zustand. Jeder Lauf vergleicht Quelle und Ziel neu 
   Scheitern zwei Ordner hintereinander an der Verbindung, hält der Job an.
 - Eine Mail, deren Upload kurz vor dem Abbruch noch ankam, wird beim nächsten Vergleich erkannt und nicht doppelt kopiert.
 - Gmail-Tageslimits (2500 MB Download, 500 MB Upload per IMAP): Der Job stoppt vorher sauber.
-  Am nächsten Tag erneut starten, er macht dort weiter. Gezählt wird im laufenden Prozess (Schätzung).
+  Am nächsten Tag erneut starten, er macht dort weiter. Gezählt wird im Browser (Schätzung).
 - Abbruch, Fehler, Neustart des Containers: einfach erneut starten.
 
 ## Tastatur
@@ -77,17 +87,18 @@ BASIC_AUTH_USER=admin BASIC_AUTH_PASS=geheim node server.js
 
 ## Sicherheit
 
-- Zugangsdaten liegen auf dem Server nur im Arbeitsspeicher. Auf Platte wird nichts gespeichert.
-- „Auf diesem Gerät merken“ (nur wenn `APP_SECRET` gesetzt ist): Der Browser speichert einen mit AES-256-GCM
-  verschlüsselten Block, den Schlüssel kennt nur der Server. Der Browser-Speicher allein ist damit wertlos.
-  Beim Öffnen der Seite werden gemerkte Postfächer automatisch verbunden, auch nach einem Container-Neustart.
-  Wer den Browser auf diesem Gerät benutzt, kommt aber an die Postfächer – nur auf eigenen Geräten nutzen.
-  Wird `APP_SECRET` geändert, sind alle gemerkten Einträge ungültig.
+- Der Server speichert keine Zugangsdaten, weder im Arbeitsspeicher noch auf Platte. Er entschlüsselt den Token
+  nur für die Dauer eines Aufrufs.
+- Der Browser speichert nur den verschlüsselten Token: im Tab-Speicher (übersteht Neuladen, endet mit dem Tab)
+  und bei „Auf diesem Gerät merken“ zusätzlich dauerhaft. Ohne den Server-Schlüssel ist der Token wertlos.
+- `APP_SECRET` setzen: Dann bleiben Tokens über Neustarts gültig und „Merken“ ist verfügbar. Ohne `APP_SECRET`
+  gilt ein Zufallsschlüssel bis zum nächsten Neustart. Wird `APP_SECRET` geändert, muss man sich neu verbinden.
+- Wer den Browser auf einem Gerät mit gemerkten Postfächern benutzt, kommt an diese Postfächer –
+  „Merken“ nur auf eigenen Geräten nutzen.
 - Die App leitet IMAP-Passwörter weiter. Betrieb nur mit TLS (z. B. hinter Traefik) und gesetzter Basic Auth.
-- Ein Container ist für einen Benutzer gedacht. Konten sind nicht pro Browser-Sitzung getrennt.
 
 ## Grenzen
 
 - Die Panel-Liste zeigt die neuesten 500 Mails pro Ordner (`?limit=` bis 5000). Der Sync verarbeitet immer alle.
 - Kein OAuth2 (Gmail/M365 brauchen App-Passwörter).
-- Jobs laufen im Prozess. Ein Neustart bricht laufende Syncs ab, ein erneuter Start setzt fort (rsync-Prinzip).
+- Ein Sync läuft nur, solange der Tab offen ist. Abbruch, Neustart von Server oder Browser: erneut starten, er setzt fort (rsync-Prinzip).

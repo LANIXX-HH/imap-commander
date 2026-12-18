@@ -5,8 +5,9 @@ services:
     environment:
       BASIC_AUTH_USER: admin
       BASIC_AUTH_PASS: bitte-aendern
-      # Schlüssel für „Auf diesem Gerät merken“ (lang und zufällig, z. B. openssl rand -hex 32).
-      # Ohne APP_SECRET ist die Funktion ausgeblendet. Wird er geändert, sind gemerkte Postfächer ungültig.
+      # Schlüssel für die verschlüsselten Zugangsdaten im Browser (lang und zufällig, z. B. openssl rand -hex 32).
+      # Ohne APP_SECRET gelten Verbindungen nur bis zum Neustart und „Merken“ ist ausgeblendet.
+      # Wird er geändert, müssen alle Postfächer neu verbunden werden.
       APP_SECRET: bitte-aendern-lang-und-zufaellig
     ports:
       - "127.0.0.1:8080:8080"
