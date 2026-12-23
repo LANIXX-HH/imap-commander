@@ -218,3 +218,4 @@ label.remember small { color: var(--c-text-muted); }
 
 /* Hinweis: Tab offen lassen */
 .job-keep { margin: 8px 20px 0; padding: 8px 12px; background: #fffce9; border-left: 4px solid #b8860b; border-radius: 0 8px 8px 0; font-size: 13px; }
+#job-summary .reason { font-weight: 400; color: var(--c-text-secondary); white-space: normal; font-size: 12px; max-width: 520px; margin-left: auto; }

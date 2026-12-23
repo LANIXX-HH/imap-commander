@@ -372,6 +372,7 @@ async function copyAll(job, src, dst, from, to, missing, res) {
     job.p.copied += r.copied.length; job.p.bytesDone += r.bytes; res.copied += r.copied.length;
     for (const f of r.failed) {
       job.p.errors++;
+      res.reason = f.e; // letzter Einzelfehler: Grund, falls am Ende Mails fehlen
       if (job.errLines < MAX_ERR_LINES) job.log('uid_err', { uid: f.uid, from, e: f.e });
       else if (job.errLines === MAX_ERR_LINES) job.log('err_quiet');
       job.errLines++;
@@ -412,10 +413,10 @@ async function syncFolder(job, src, dst, { from, to }, opts) {
     } catch (e) {
       if (e instanceof QuotaStop || e.code === 'auth' || e.code === 'invalid') throw e;
       if (!isConnErr(e)) { // Server hat klar abgelehnt (z. B. Ordner unbekannt) – Wiederholen hilft nicht
-        job.log('folder_err', { from, to, e: e.message }); res.status = 'failed'; return res;
+        job.log('folder_err', { from, to, e: e.message }); res.status = 'failed'; res.reason = e.message; return res;
       }
       connFails++;
-      if (connFails >= MAX_CONN_FAILS) { job.log('folder_err', { from, to, e: e.message }); res.status = 'failed'; res.connLost = true; return res; }
+      if (connFails >= MAX_CONN_FAILS) { job.log('folder_err', { from, to, e: e.message }); res.status = 'failed'; res.connLost = true; res.reason = e.message; return res; }
       job.log('conn_lost', { from, e: e.message, n: connFails, max: MAX_CONN_FAILS - 1 });
       await sleep(5000 * 2 ** (connFails - 1)); // 5 s, 10 s, 20 s
     }
@@ -501,12 +502,15 @@ function setProvider(id) {
   const f = $('#account-form'), prov = PROVIDERS.find((x) => x.id === id);
   f.provider.value = id || '';
   const h = $('#provider-hint');
+  updatePwLabel(prov);
   if (!prov) { h.hidden = true; return; }
   if (prov.host) { f.host.value = prov.host; f.port.value = 993; f.secure.checked = true; }
   else if (prov.id === 'other') { f.host.value = ''; }
   $('#srv').open = prov.id === 'other';
   h.innerHTML = providerHint(prov); h.hidden = !providerHint(prov); h.classList.toggle('warn', !!prov.warn);
 }
+// Beschriftung des Passwortfelds je nach Anbieter, z. B. „Passwort für externe Anwendungen“ bei Mail.ru
+function updatePwLabel(prov) { $('#account-form [data-i18n="f_pass"]').textContent = t(prov?.pw || 'f_pass'); }
 $('#provider').onchange = (e) => setProvider(e.target.value);
 $('#account-form').user.addEventListener('input', (e) => { const p = providerByEmail(e.target.value); if (p) setProvider(p.id); });
 
@@ -549,7 +553,7 @@ const isVirtual = (f) => ['\\All', '\\Flagged', '\\Important', '\\Junk'].include
 function renderSummary(list) {
   const box = $('#job-summary');
   const label = (x) => t(x.status === 'dry' && !x.missing ? 'st_dry_none' : 'st_' + x.status, { m: x.missing, size: fmtBytes(x.bytes || 0) });
-  box.innerHTML = `<b>${t('sum_title')}</b><table>${list.map((x) => `<tr class="st-${x.status === 'dry' && !x.missing ? 'ok' : x.status}"><td>${esc(x.from)} → ${esc(x.to)}</td><td>${esc(label(x))}</td></tr>`).join('')}</table>`;
+  box.innerHTML = `<b>${t('sum_title')}</b><table>${list.map((x) => `<tr class="st-${x.status === 'dry' && !x.missing ? 'ok' : x.status}"><td>${esc(x.from)} → ${esc(x.to)}</td><td>${esc(label(x))}${x.reason && x.status !== 'ok' ? `<div class="reason" title="${esc(x.reason)}">${t('reason')}: ${esc(x.reason.length > 140 ? x.reason.slice(0, 140) + '…' : x.reason)}</div>` : ''}</td></tr>`).join('')}</table>`;
   box.hidden = !list.length;
 }
 
@@ -670,6 +674,7 @@ function applyLang() {
   fillProviders();
   const prov = PROVIDERS.find((x) => x.id === $('#provider').value);
   if (prov) $('#provider-hint').innerHTML = providerHint(prov);
+  updatePwLabel(prov);
   fillAccountSelects();
   refreshAccounts();
   panels.forEach(render);
