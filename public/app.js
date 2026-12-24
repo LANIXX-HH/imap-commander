@@ -372,7 +372,7 @@ async function copyAll(job, src, dst, from, to, missing, res) {
     job.p.copied += r.copied.length; job.p.bytesDone += r.bytes; res.copied += r.copied.length;
     for (const f of r.failed) {
       job.p.errors++;
-      res.reason = f.e; // letzter Einzelfehler: Grund, falls am Ende Mails fehlen
+      res.reason = f.e; res.roundFailed = (res.roundFailed || 0) + 1; // letzter Einzelfehler: Grund, falls am Ende Mails fehlen
       if (job.errLines < MAX_ERR_LINES) job.log('uid_err', { uid: f.uid, from, e: f.e });
       else if (job.errLines === MAX_ERR_LINES) job.log('err_quiet');
       job.errLines++;
@@ -405,10 +405,14 @@ async function syncFolder(job, src, dst, { from, to }, opts) {
       }
       if (!d.missing.length) { res.status = 'ok'; return res; }
       if (copyRounds >= MAX_ROUNDS || d.missing.length >= lastMissing) {
-        res.status = 'incomplete'; job.log('incomplete', { from, to, m: d.missing.length }); return res;
+        res.status = 'incomplete'; job.log('incomplete', { from, to, m: d.missing.length });
+        res.missingList = d.missing.slice(0, 200); res.srcId = src.id;
+        // Kopiert ohne Fehler, aber trotzdem „fehlend“: Das Ziel erkennt die Mails nicht wieder
+        if (copyRounds > 0 && !res.roundFailed) { res.reason = t('reason_unrecognized'); res.unrecognized = true; }
+        return res;
       }
-      if (copyRounds > 0) job.log('retry_round', { from, m: d.missing.length });
-      lastMissing = d.missing.length; copyRounds++;
+      if (copyRounds > 0) { job.log('retry_round', { from, m: d.missing.length }); job.p.total += d.missing.length; job.p.bytesTotal += d.bytes; }
+      lastMissing = d.missing.length; copyRounds++; res.roundFailed = 0;
       await copyAll(job, src, dst, from, to, d.missing, res);
     } catch (e) {
       if (e instanceof QuotaStop || e.code === 'auth' || e.code === 'invalid') throw e;
@@ -552,8 +556,16 @@ const isVirtual = (f) => ['\\All', '\\Flagged', '\\Important', '\\Junk'].include
 
 function renderSummary(list) {
   const box = $('#job-summary');
-  const label = (x) => t(x.status === 'dry' && !x.missing ? 'st_dry_none' : 'st_' + x.status, { m: x.missing, size: fmtBytes(x.bytes || 0) });
-  box.innerHTML = `<b>${t('sum_title')}</b><table>${list.map((x) => `<tr class="st-${x.status === 'dry' && !x.missing ? 'ok' : x.status}"><td>${esc(x.from)} → ${esc(x.to)}</td><td>${esc(label(x))}${x.reason && x.status !== 'ok' ? `<div class="reason" title="${esc(x.reason)}">${t('reason')}: ${esc(x.reason.length > 140 ? x.reason.slice(0, 140) + '…' : x.reason)}</div>` : ''}</td></tr>`).join('')}</table>`;
+  const label = (x) => t(x.status === 'dry' && !x.missing ? 'st_dry_none' : x.unrecognized ? 'st_unrecognized' : 'st_' + x.status, { m: x.missing, size: fmtBytes(x.bytes || 0) });
+  const missingHtml = (x, k) => !x.missingList?.length ? '' : `<tr class="miss"><td colspan="2"><details><summary>${t('missing_show', { n: x.missing })}</summary>
+    <p class="hint">${t('missing_hint')}</p><table>${x.missingList.map(([uid, size, subj, from, date, noId], i) =>
+      `<tr><td>${fmtDate(date)}</td><td>${esc(from || '')}</td><td>${esc(subj || '')}${noId ? ` <small>(${t('no_msgid')})</small>` : ''}</td><td>${fmtBytes(size || 0)}</td><td><a href="#" data-dl="${k}:${i}">⤓ .eml</a></td></tr>`).join('')}</table></details></td></tr>`;
+  box.innerHTML = `<b>${t('sum_title')}</b><table>${list.map((x, k) => `<tr class="st-${x.status === 'dry' && !x.missing ? 'ok' : x.status}"><td>${esc(x.from)} → ${esc(x.to)}</td><td>${esc(label(x))}${x.reason && x.status !== 'ok' ? `<div class="reason" title="${esc(x.reason)}">${t('reason')}: ${esc(x.reason.length > 220 ? x.reason.slice(0, 220) + '…' : x.reason)}</div>` : ''}</td></tr>${missingHtml(x, k)}`).join('')}</table>`;
+  box.querySelectorAll('[data-dl]').forEach((a) => a.onclick = (ev) => {
+    ev.preventDefault();
+    const [k, i] = a.dataset.dl.split(':').map(Number), x = list[k];
+    downloadPost('/api/raw', { token: tok(x.srcId), folder: x.from, uid: x.missingList[i][0] });
+  });
   box.hidden = !list.length;
 }
 

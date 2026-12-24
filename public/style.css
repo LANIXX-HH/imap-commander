@@ -209,7 +209,7 @@ dialog.guide { max-width: 720px; }
 label.remember { align-items: flex-start !important; margin: 4px 0 12px !important; }
 label.remember small { color: var(--c-text-muted); }
 #map-table small.virt { color: #8d6708; }
-#job-summary { margin: 4px 20px 8px; max-height: 30%; overflow: auto; border: 1px solid var(--c-border-divider); border-radius: 8px; padding: 8px 12px; font-size: 13px; }
+#job-summary { margin: 4px 20px 8px; max-height: 45%; overflow: auto; border: 1px solid var(--c-border-divider); border-radius: 8px; padding: 8px 12px; font-size: 13px; }
 #job-summary table { width: 100%; border-collapse: collapse; margin-top: 6px; }
 #job-summary td { padding: 3px 6px; border-top: 1px solid var(--c-border-divider); }
 #job-summary td:last-child { text-align: right; white-space: nowrap; }
@@ -219,3 +219,7 @@ label.remember small { color: var(--c-text-muted); }
 /* Hinweis: Tab offen lassen */
 .job-keep { margin: 8px 20px 0; padding: 8px 12px; background: #fffce9; border-left: 4px solid #b8860b; border-radius: 0 8px 8px 0; font-size: 13px; }
 #job-summary .reason { font-weight: 400; color: var(--c-text-secondary); white-space: normal; font-size: 12px; max-width: 520px; margin-left: auto; }
+#job-summary tr.miss > td { border-top: 0; padding-top: 0; }
+#job-summary details summary { cursor: pointer; color: var(--c-primary); font-weight: 700; }
+#job-summary details .hint { margin: 6px 0; color: var(--c-text-secondary); }
+#job-summary details table td { text-align: left !important; white-space: normal !important; font-size: 12px; }

@@ -258,28 +258,39 @@ app.post('/api/attachment', wrap(async (req, res) => {
 
 // ---------- Sync-Bausteine (die Schleife selbst läuft im Browser) ----------
 
-// Schlüssel zur Dublettenerkennung: Message-ID, sonst Hash aus Datum+Betreff+Größe (wie imapsync).
-function keyFor(msgIdHeader, envelope, size) {
+// Schlüssel zur Dublettenerkennung: die Message-ID.
+// Fehlt sie, ein Hash aus Kopfdaten, die beim Kopieren gleich bleiben (Datum, Betreff, Absender, Empfänger).
+// Bewusst NICHT die Größe: Manche Server (z. B. Mail.ru) melden eine andere Größe, als das Ziel nach dem
+// Speichern meldet. Dann würde die Mail nie wiedererkannt und bei jedem Lauf erneut kopiert.
+const addrs = (list) => (list || []).map((a) => (a.address || a.name || '').toLowerCase()).sort().join(',');
+function msgIdOf(msgIdHeader, envelope) {
   const m = /message-id:\s*(<[^>]+>|\S+)/i.exec(msgIdHeader || '');
-  if (m) return 'mid:' + m[1].trim().toLowerCase();
-  const raw = `${envelope?.date || ''}|${envelope?.subject || ''}|${size}`;
+  return (m ? m[1] : envelope?.messageId || '').trim().toLowerCase();
+}
+function keyFor(msgIdHeader, envelope) {
+  const id = msgIdOf(msgIdHeader, envelope);
+  if (id) return 'mid:' + id;
+  const d = envelope?.date ? new Date(envelope.date).toISOString() : '';
+  const raw = `${d}|${envelope?.subject || ''}|${addrs(envelope?.from)}|${addrs(envelope?.to)}`;
   return 'h:' + crypto.createHash('sha1').update(raw).digest('hex');
 }
 
 // Index eines Ordners: Schlüssel -> [UIDs] (mehrere bei gleicher Message-ID) und Größe je UID
 async function folderIndex(c, folder) {
-  const keys = new Map(), sizes = new Map();
+  const keys = new Map(), sizes = new Map(), meta = new Map();
   const lock = await c.getMailboxLock(folder, { readOnly: true });
   try {
-    if (!c.mailbox.exists) return { keys, sizes };
+    if (!c.mailbox.exists) return { keys, sizes, meta };
     for await (const m of c.fetch('1:*', { uid: true, envelope: true, size: true, headers: ['message-id'] })) {
-      const k = keyFor(m.headers?.toString(), m.envelope, m.size);
+      const k = keyFor(m.headers?.toString(), m.envelope);
       if (!keys.has(k)) keys.set(k, []);
       keys.get(k).push(m.uid);
       sizes.set(m.uid, m.size || 0);
+      // Kurzinfo, damit der Nutzer fehlende Mails sehen kann
+      meta.set(m.uid, [m.envelope?.subject || '', (m.envelope?.from || []).map((x) => x.name || x.address).join(', '), m.envelope?.date || null, !k.startsWith('mid:')]);
     }
   } finally { lock.release(); }
-  return { keys, sizes };
+  return { keys, sizes, meta };
 }
 
 async function isSelectable(c, folder) {
@@ -304,7 +315,7 @@ app.post('/api/diff', wrap(async (req, res) => {
       if (onlyUids && !onlyUids.has(uid)) return;
       if (i < have) { present++; return; }
       const size = sIdx.sizes.get(uid) || 0;
-      missing.push([uid, size]); bytes += size;
+      missing.push([uid, size, ...(sIdx.meta.get(uid) || [])]); bytes += size; // [uid, Größe, Betreff, Von, Datum, ohne Message-ID]
     });
   }
   res.json({ missing, bytes, present, srcCount: sIdx.sizes.size, dstCount: dIdx.sizes.size, dstSelectable });
